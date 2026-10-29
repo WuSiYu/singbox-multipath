@@ -199,7 +199,7 @@ func TestHelloRejectsBoosterStatus(t *testing.T) {
 	}()
 	if _, err := readHelloResponse(client); err == nil {
 		t.Fatal("expected rejected hello response")
-	} else if !strings.Contains(err.Error(), "not established yet or is already closed") {
+	} else if !strings.Contains(err.Error(), "no such session on the server") {
 		t.Fatalf("rejection reason missing from error: %v", err)
 	} else if reason, loaded := helloRejectReasonFromError(err); !loaded || reason != helloRejectSessionUnavailable {
 		t.Fatalf("structured rejection reason missing from error: %v", err)

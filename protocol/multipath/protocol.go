@@ -129,7 +129,7 @@ func (r helloRejectReason) String() string {
 	case helloRejectLegUnavailable:
 		return "leg already attached or joining, or server memory limit reached"
 	case helloRejectSessionUnavailable:
-		return "control session is not established yet or is already closed"
+		return "no such session on the server (not created yet or already closed)"
 	case helloRejectPolicy:
 		return "invalid multipath session policy"
 	case helloRejectVersion:

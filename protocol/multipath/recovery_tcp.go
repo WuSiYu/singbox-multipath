@@ -199,13 +199,17 @@ func (o *Outbound) maintainLeg(core *mpCore, session [16]byte, id byte, destinat
 				core.Close()
 				return
 			}
+			if core.isClosing() {
+				<-core.Done()
+				return
+			}
 			if time.Since(attached) >= legBackoffMax {
 				backoff = 0
 			}
-			if id == 1 && !core.isDone() {
+			if id == 1 {
 				status.setLeg1Phase(leg1PhaseRetrying)
-				o.logger.WarnContext(core.ctx, "multipath leg", id, " lost; reconnecting via ", o.tags[id])
 			}
+			o.logger.WarnContext(core.ctx, "multipath leg", id, " lost (", leg.closeErr, "); reconnecting via ", o.tags[id])
 			continue
 		}
 		if !confirmed.Load() && time.Now().After(createDeadline) {

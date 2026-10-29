@@ -2,7 +2,6 @@ package multipath
 
 import (
 	"errors"
-	"io"
 	"math"
 	"time"
 )
@@ -161,7 +160,7 @@ func (c *mpCore) legReadLoop(leg *mpLeg) {
 			// Session close follows the acknowledged DATA_FIN, so it is
 			// ordered by the byte stream and valid on any leg.
 			c.notePeerCloseReason(frame.closeReason)
-			c.peerSessionClosed(io.EOF)
+			c.peerSessionClosed(&sessionCloseError{reason: frame.closeReason, server: !c.cfg.Server})
 			return
 		case frameTypeFIN:
 			err = c.receiveMapping(leg, frame)

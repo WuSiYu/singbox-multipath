@@ -3,9 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
@@ -92,5 +94,39 @@ func TestMultipathNormalTCPHalfClose(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A target the server cannot reach ends the session before any data. The
+// client reads an unexpected EOF that says the server's side failed.
+func TestMultipathTargetDialFailureReported(t *testing.T) {
+	for _, tfo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("tfo=%t", tfo), func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			refused := M.SocksaddrFromNet(ln.Addr())
+			ln.Close()
+			leg0 := multipathTestLeg{tag: "leg0", kind: multipathTestLegDirect, proxyPort: otherPort}
+			leg1 := multipathTestLeg{tag: "leg1", kind: multipathTestLegDirect, proxyPort: otherClientPort}
+			instance := startInstance(t, multipathTFOTestOptions(tfo, leg0, leg1, shadowaead.List[0], mkBase64(t, 16)))
+			time.Sleep(50 * time.Millisecond)
+			d, found := instance.Outbound().Outbound("mp-out")
+			if !found {
+				t.Fatal("outbound missing")
+			}
+			c, err := d.DialContext(context.Background(), "tcp", refused)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+			_, _ = c.Write([]byte("request"))
+			_, err = c.Read(make([]byte, 1))
+			if !errors.Is(err, io.ErrUnexpectedEOF) || !strings.Contains(err.Error(), "the server's connection to the destination failed") {
+				t.Fatalf("read %v, want the server's target failure", err)
+			}
+		})
 	}
 }

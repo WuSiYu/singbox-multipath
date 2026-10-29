@@ -33,6 +33,14 @@ func (c *mpCore) stopWorkerAdmission() {
 	c.workerMu.Unlock()
 }
 
+// isClosing reports that shutdown has begun. The legs close before Done, so
+// a leg closing now is part of the shutdown rather than a leg loss.
+func (c *mpCore) isClosing() bool {
+	c.workerMu.Lock()
+	defer c.workerMu.Unlock()
+	return c.workerClosed
+}
+
 func (c *mpCore) Context() context.Context {
 	return c.ctx
 }

@@ -62,6 +62,59 @@ func (c *mpCore) wireCloseReason() byte {
 	}
 }
 
+// sessionCloseError is a session close received from the peer. Sent after
+// the peer's DATA_FIN was acknowledged it ends the stream like io.EOF; sent
+// before, it truncates the stream, and the application reads why.
+type sessionCloseError struct {
+	reason    byte
+	server    bool // the peer is the server
+	truncated bool
+}
+
+func (e *sessionCloseError) Is(target error) bool {
+	if e.truncated {
+		return target == io.ErrUnexpectedEOF
+	}
+	return target == io.EOF
+}
+
+func (e *sessionCloseError) Error() string {
+	peer := "client"
+	if e.server {
+		peer = "server"
+	}
+	message := "multipath " + peer + " closed the session"
+	if !e.truncated {
+		return message
+	}
+	message += " before the end of data"
+	switch e.reason {
+	case closeReasonEndpoint:
+		if e.server {
+			return message + ": the server's connection to the destination failed"
+		}
+		return message + ": the client's application connection failed"
+	case closeReasonTransport:
+		return message + ": multipath transport failure on the " + peer
+	case closeReasonShutdown:
+		return message + ": the " + peer + " is shutting down"
+	default:
+		return message
+	}
+}
+
+// truncatedReadError is what the application reads in place of a FIN that
+// the peer's close made unreachable.
+func truncatedReadError(err error) error {
+	var closed *sessionCloseError
+	if errors.As(err, &closed) {
+		truncated := *closed
+		truncated.truncated = true
+		return &truncated
+	}
+	return io.ErrUnexpectedEOF
+}
+
 func (c *mpCore) notePeerCloseReason(reason byte) {
 	switch reason {
 	case closeReasonEndpoint:

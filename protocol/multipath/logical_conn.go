@@ -180,7 +180,7 @@ func (c *logicalConn) Write(buffer []byte) (int, error) {
 func (c *logicalConn) setTerminalError(err error, drainReceive bool) {
 	readErr, writeErr := err, err
 	if errors.Is(err, io.EOF) {
-		readErr, writeErr = io.ErrUnexpectedEOF, net.ErrClosed
+		readErr, writeErr = truncatedReadError(err), net.ErrClosed
 	}
 	c.errorMu.Lock()
 	if !drainReceive {

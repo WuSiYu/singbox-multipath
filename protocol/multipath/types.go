@@ -31,6 +31,7 @@ type coreConfig struct {
 	OnStatusEvent                  func()
 	OnProtocolError                func(error)
 	SendStatus                     bool
+	Server                         bool // inbound side; names the peer in close errors
 	HandshakeTimeout               time.Duration
 	// LegAbsentTimeout ends a session that has had no attached leg this long.
 	LegAbsentTimeout time.Duration
@@ -147,6 +148,7 @@ type mpLeg struct {
 	writerDone            chan struct{}
 	readerDone            chan struct{}
 	closeOne              sync.Once
+	closeErr              error // set before done is closed
 	queuedBytes           atomic.Int64
 	writingBytes          atomic.Int64
 	writeStarted          atomic.Int64
@@ -297,6 +299,7 @@ func (l *mpLeg) Done() <-chan struct{} {
 
 func (l *mpLeg) close(err error) {
 	l.closeOne.Do(func() {
+		l.closeErr = err
 		l.queueMu.Lock()
 		close(l.done)
 		l.queueMu.Unlock()

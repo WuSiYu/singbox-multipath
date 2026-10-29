@@ -329,6 +329,7 @@ func (i *Inbound) NewConnection(ctx context.Context, conn net.Conn, metadata ada
 		i.rejectHello(conn, onClose, helloRejectPolicy, err)
 		return
 	}
+	cfg.Server = true
 	cfg.HandshakeTimeout = i.handshakeTimeout
 	cfg.LegAbsentTimeout = legAbsentTimeout(i.handshakeTimeout)
 	if group != nil {

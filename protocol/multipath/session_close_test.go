@@ -2,6 +2,7 @@ package multipath
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync/atomic"
@@ -83,6 +84,112 @@ func TestSessionCloseOnAnyLegEndsSession(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("session close on leg1 was ignored")
 	}
+}
+
+// A session close that arrives before the peer's FIN truncates the stream.
+// The application still reads an unexpected EOF, now naming the side that
+// failed; after a complete stream it reads a plain EOF.
+func TestSessionCloseTruncationNamesPeerReason(t *testing.T) {
+	for _, test := range []struct {
+		server bool
+		reason byte
+		fin    bool
+		want   string
+	}{
+		{false, closeReasonEndpoint, false, "multipath server closed the session before the end of data: the server's connection to the destination failed"},
+		{false, closeReasonTransport, false, "multipath server closed the session before the end of data: multipath transport failure on the server"},
+		{false, closeReasonShutdown, false, "multipath server closed the session before the end of data: the server is shutting down"},
+		{false, closeReasonUnknown, false, "multipath server closed the session before the end of data"},
+		{true, closeReasonEndpoint, false, "multipath client closed the session before the end of data: the client's application connection failed"},
+		{false, closeReasonEndpoint, true, ""},
+	} {
+		cfg := testCoreConfig()
+		cfg.Server = test.server
+		core, appConn := newCore(context.Background(), cfg)
+		coreConn, peerConn := net.Pipe()
+		if _, err := core.addLeg(0, coreConn, nil); err != nil {
+			t.Fatal(err)
+		}
+		go func() { _, _ = io.Copy(io.Discard, peerConn) }()
+		if test.fin {
+			if err := writeWireFrame(peerConn, wireFrame{typ: frameTypeFIN}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeWireFrame(peerConn, wireFrame{typ: frameTypeSessionClose, closeReason: test.reason}); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-core.Done():
+		case <-time.After(time.Second):
+			t.Fatal("session close was ignored")
+		}
+		_, err := appConn.Read(make([]byte, 1))
+		if test.fin {
+			if err != io.EOF {
+				t.Fatalf("complete stream read %v, want EOF", err)
+			}
+		} else if !errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF) || err.Error() != test.want {
+			t.Fatalf("server=%v reason=%d: read %q, want unexpected EOF %q", test.server, test.reason, err, test.want)
+		}
+		appConn.Close()
+		peerConn.Close()
+		waitCoreRelease(t, core)
+	}
+}
+
+type warnCountingLogger struct {
+	L.ContextLogger
+	warnings atomic.Int64
+}
+
+func (l *warnCountingLogger) WarnContext(context.Context, ...any) { l.warnings.Add(1) }
+
+// A session that ends closes its legs before it reports done. A leg that
+// closes while still attached is that shutdown, not a leg loss: the leg
+// manager neither reports it nor spins on it until the session is done.
+func TestMaintainLegIgnoresSessionShutdown(t *testing.T) {
+	core, appConn := newCore(context.Background(), testCoreConfig())
+	t.Cleanup(func() { appConn.Close() })
+	for legID := uint8(0); legID < 2; legID++ {
+		coreConn, peerConn := net.Pipe()
+		if _, err := core.addLeg(legID, coreConn, nil); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { peerConn.Close() })
+		go func() { _, _ = io.Copy(io.Discard, peerConn) }()
+	}
+	logger := &warnCountingLogger{ContextLogger: L.NOP()}
+	outbound := &Outbound{
+		ctx:              context.Background(),
+		logger:           logger,
+		tags:             []string{"primary", "secondary"},
+		children:         []adapter.Outbound{nil, nil},
+		handshakeTimeout: time.Second,
+		cfg:              testCoreConfig(),
+	}
+	var confirmed atomic.Bool
+	confirmed.Store(true)
+	done := make(chan struct{})
+	go func() {
+		outbound.maintainLeg(core, [16]byte{1}, 1, "example.com:443", &confirmed, time.Now().Add(time.Second), nil)
+		close(done)
+	}()
+	// Hold open the window between closing the legs and closing done. A
+	// redial here would dereference the absent child outbound.
+	core.stopWorkerAdmission()
+	core.getLeg(1).close(errCoreClosed)
+	time.Sleep(20 * time.Millisecond)
+	if warnings := logger.warnings.Load(); warnings != 0 {
+		t.Fatalf("session shutdown reported as %d leg losses", warnings)
+	}
+	core.Close()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("leg manager outlived the session")
+	}
+	waitCoreRelease(t, core)
 }
 
 // A confirmed session that the server reports as unavailable has ended there;
