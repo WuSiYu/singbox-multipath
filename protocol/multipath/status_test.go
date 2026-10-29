@@ -632,3 +632,66 @@ func TestStatusAggregatingFollowsLeg1Data(t *testing.T) {
 		t.Fatalf("quiet leg1 still reported %s", got)
 	}
 }
+
+// A connection keeps its delivery estimate while idle. The node's remote
+// scheduler estimate sums only connections sending on the leg, not the stale
+// estimates of idle keep-alive connections.
+func TestRemoteDeliveryEstimateCountsSendingConnections(t *testing.T) {
+	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{cfg: testCoreConfig()})
+	now := time.Now()
+	report := func(core *mpCore, sequence uint64, at time.Duration, tx, outstanding, rate uint64, rtt time.Duration) {
+		core.handlePeerSenderStatus(senderStatus{
+			Sequence: sequence, LegTX: [2]uint64{tx, tx}, LegOutstanding: [2]uint64{outstanding, outstanding},
+			LegDeliveryRate: [2]uint64{rate, rate}, LegDeliveryRTT: [2]uint64{uint64(rtt), uint64(rtt)}, LegMinimumRTT: [2]uint64{uint64(rtt), uint64(rtt)},
+		}, now.Add(at))
+	}
+	sessions := make([]*mpCore, 3)
+	for index := range sessions {
+		core, appConn := newCore(context.Background(), testCoreConfig())
+		t.Cleanup(func() { appConn.Close(); core.Close() })
+		status.addSession([16]byte{byte(index + 1)}, "example.com:443", core, leg1PhaseReady)
+		sessions[index] = core
+	}
+	// Sending: its bytes advanced a second ago.
+	report(sessions[0], 1, -2*time.Second, 100, 0, 1000, 40*time.Millisecond)
+	report(sessions[0], 2, -time.Second, 200, 0, 1000, 40*time.Millisecond)
+	// Idle: its last estimate predates ten seconds without bytes.
+	report(sessions[1], 1, -10*time.Second, 50, 0, 900000, 800*time.Millisecond)
+	report(sessions[1], 2, -time.Second, 50, 0, 900000, 800*time.Millisecond)
+	// Stalled: no new bytes, but data are still in flight on the leg.
+	report(sessions[2], 1, -10*time.Second, 70, 7, 500, 20*time.Millisecond)
+	report(sessions[2], 2, -time.Second, 70, 7, 500, 20*time.Millisecond)
+	for _, leg := range status.buildDocument(now).Node.Legs {
+		if leg.RemoteDeliveryRate != 1500 || leg.RemoteDeliveryRTT != 40 || leg.RemoteMinimumRTT != 20 {
+			t.Fatalf("leg%d estimate rate=%d rtt=%d min=%d, want 1500/40/20", leg.ID, leg.RemoteDeliveryRate, leg.RemoteDeliveryRTT, leg.RemoteMinimumRTT)
+		}
+	}
+}
+
+// A leg keeps showing its latest visible event. Harmless events and those an
+// endpoint caused arrive constantly from short connections; they are counted
+// (endpoint ones are not) but never replace a visible event.
+func TestLegErrorKeepsVisibleEvent(t *testing.T) {
+	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{legTags: [2]string{"leg0", "leg1"}, cfg: testCoreConfig()})
+	now := time.Now()
+	record := func(at time.Duration, err error) {
+		status.recordLegError(1, "secondary_handshake", "example.com:443", "1", 0, err, now.Add(at))
+	}
+	leg := func() statusLeg { return status.buildDocument(now.Add(time.Minute)).Node.Legs[1] }
+	endpoint := &sourcedLegError{error: context.Canceled, source: closeSourceLocalEndpoint}
+	record(0, endpoint)
+	if got := leg(); got.LastErrorSource != "local_endpoint" || got.ErrorCount != 0 {
+		t.Fatalf("hidden event with nothing to keep: %+v", got)
+	}
+	record(time.Second, context.DeadlineExceeded)
+	record(2*time.Second, endpoint)
+	record(3*time.Second, io.EOF)
+	if got := leg(); got.LastError != context.DeadlineExceeded.Error() || got.LastErrorHarmless || got.ErrorCount != 2 ||
+		got.LastErrorAt != now.Add(time.Second).Format(time.RFC3339Nano) {
+		t.Fatalf("visible event was replaced or miscounted: error=%q harmless=%v count=%d at=%s", got.LastError, got.LastErrorHarmless, got.ErrorCount, got.LastErrorAt)
+	}
+	record(4*time.Second, errors.New("invalid multipath data mapping"))
+	if got := leg(); got.LastError != "invalid multipath data mapping" || got.ErrorCount != 3 {
+		t.Fatalf("a newer visible event did not replace the old one: %+v", got)
+	}
+}

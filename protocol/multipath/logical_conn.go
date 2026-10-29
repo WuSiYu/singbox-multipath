@@ -242,6 +242,16 @@ func (c *logicalConn) closeInternal() (error, bool) {
 	return nil, closed
 }
 
+// HandshakeFailure is the router reporting that the connection this stream
+// relays to could not be opened. The router calls Close next, which alone
+// would end the session as a normal close with DATA_FIN; failing it first
+// tells the peer that the destination side failed.
+func (c *logicalConn) HandshakeFailure(err error) error {
+	c.core.noteCloseSource(closeSourceLocalEndpoint)
+	c.core.fail(err)
+	return nil
+}
+
 func (c *logicalConn) Close() error {
 	c.readClosedByApp.Store(true)
 	c.writeClosedByApp.Store(true)

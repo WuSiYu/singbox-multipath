@@ -246,6 +246,11 @@ type statusSession struct {
 // transfer arriving in bursts does not flip the state every second.
 const statusLeg1Hold = 3 * time.Second
 
+// remoteDeliveryActiveWindow is how long after its bytes on a leg last
+// advanced a connection's remote estimates still describe that leg. Remote
+// reports arrive every second while they change.
+const remoteDeliveryActiveWindow = 3 * time.Second
+
 func statusSessionID(id [16]byte) string {
 	return hex.EncodeToString(id[:4])
 }
@@ -300,6 +305,11 @@ type statusErrorEvent struct {
 	transient   bool
 	harmless    bool
 	at          time.Time
+}
+
+func (e statusErrorEvent) visible() bool {
+	return !e.at.IsZero() && !e.harmless &&
+		e.source != closeSourceLocalEndpoint.String() && e.source != closeSourceRemoteEndpoint.String()
 }
 
 type udpTrafficCounters struct {
@@ -426,6 +436,15 @@ func (s *outboundStatus) recordLegError(legID uint8, stage string, destination s
 	count := s.legErrors[legID].count
 	if !isEndpointLegError(err) {
 		count++
+	}
+	// Each leg shows its latest event worth showing. A harmless event, or
+	// one an endpoint caused, is still counted but never replaces a visible
+	// event: short connections end all the time, and their events would
+	// otherwise clear a real failure within seconds.
+	if (harmless || isEndpointLegError(err)) && s.legErrors[legID].visible() {
+		s.legErrors[legID].count = count
+		s.access.Unlock()
+		return
 	}
 	s.legErrors[legID] = statusErrorEvent{
 		message:     err.Error(),
@@ -1077,11 +1096,16 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			leg.PipelineLimit += snapshot.legPipeline[legIndex]
 			leg.Outstanding += snapshot.legOutstanding[legIndex]
 			if remote.status.Sequence > 0 {
-				leg.RemoteDeliveryRate += remote.status.LegDeliveryRate[legIndex]
-				leg.RemoteDeliveryRTT = max(leg.RemoteDeliveryRTT, remote.status.LegDeliveryRTT[legIndex]/uint64(time.Millisecond))
-				rtt := remote.status.LegMinimumRTT[legIndex] / uint64(time.Millisecond)
-				if rtt > 0 && (leg.RemoteMinimumRTT == 0 || rtt < leg.RemoteMinimumRTT) {
-					leg.RemoteMinimumRTT = rtt
+				// An estimate is kept, unchanged, while its connection is idle.
+				// Summing those of idle keep-alive connections multiplies the
+				// path rate, so only connections now sending on this leg count.
+				if remote.status.LegOutstanding[legIndex] > 0 || now.Sub(remote.legSentAt[legIndex]) <= remoteDeliveryActiveWindow {
+					leg.RemoteDeliveryRate += remote.status.LegDeliveryRate[legIndex]
+					leg.RemoteDeliveryRTT = max(leg.RemoteDeliveryRTT, remote.status.LegDeliveryRTT[legIndex]/uint64(time.Millisecond))
+					rtt := remote.status.LegMinimumRTT[legIndex] / uint64(time.Millisecond)
+					if rtt > 0 && (leg.RemoteMinimumRTT == 0 || rtt < leg.RemoteMinimumRTT) {
+						leg.RemoteMinimumRTT = rtt
+					}
 				}
 				leg.RemotePipelineLimit += remote.status.LegPipeline[legIndex]
 				leg.RemoteOutstanding += remote.status.LegOutstanding[legIndex]

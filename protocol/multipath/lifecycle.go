@@ -7,6 +7,8 @@ import (
 	"net"
 	"sync/atomic"
 	"time"
+
+	N "github.com/sagernet/sing/common/network"
 )
 
 const applicationCloseIdleTimeout = 2 * time.Minute
@@ -304,8 +306,20 @@ func (c *mpCore) finishLegShutdown(leg *mpLeg, request legShutdownRequest) {
 	if request.status != nil {
 		_ = writeWireFrame(leg.conn, wireFrame{typ: frameTypeSenderStatus, status: *request.status})
 	}
-	if request.frameType != 0 {
-		_ = writeWireFrame(leg.conn, wireFrame{typ: request.frameType, closeReason: c.wireCloseReason()})
+	if request.frameType != 0 && writeWireFrame(leg.conn, wireFrame{typ: request.frameType, closeReason: c.wireCloseReason()}) == nil {
+		// Closing a transport with unread data resets it (TCP RST, QUIC
+		// STOP_SENDING), and the peer's next write failure can discard the
+		// terminal frame unread. Half-close instead, and let the reader drain
+		// until the peer closes too, or briefly.
+		writer, _ := N.UnwrapCountWriter(leg.conn, nil)
+		if closer, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok && closer.CloseWrite() == nil {
+			timer := time.NewTimer(sessionCloseDrainTimeout)
+			select {
+			case <-leg.readerDone:
+			case <-timer.C:
+			}
+			timer.Stop()
+		}
 	}
 	leg.close(request.err)
 }

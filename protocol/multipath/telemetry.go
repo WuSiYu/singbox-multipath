@@ -231,6 +231,9 @@ func readSenderStatus(conn net.Conn) (senderStatus, error) {
 type peerSenderStatus struct {
 	status     senderStatus
 	receivedAt time.Time
+	// legSentAt is when a report last showed the peer's bytes on a leg
+	// advance; a leg idle since then keeps its last, outdated estimates.
+	legSentAt [2]time.Time
 }
 
 type legRTTSnapshot struct {
@@ -360,7 +363,13 @@ func (c *mpCore) nextSenderStatus(now time.Time) senderStatus {
 func (c *mpCore) handlePeerSenderStatus(status senderStatus, receivedAt time.Time) {
 	c.peerStatusMu.Lock()
 	if status.Sequence > c.peerStatus.status.Sequence {
-		c.peerStatus = peerSenderStatus{status: status, receivedAt: receivedAt}
+		legSentAt := c.peerStatus.legSentAt
+		for index := range legSentAt {
+			if status.LegTX[index] > c.peerStatus.status.LegTX[index] {
+				legSentAt[index] = receivedAt
+			}
+		}
+		c.peerStatus = peerSenderStatus{status: status, receivedAt: receivedAt, legSentAt: legSentAt}
 	}
 	c.peerStatusMu.Unlock()
 }

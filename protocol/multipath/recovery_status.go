@@ -7,6 +7,14 @@ type recoveryPathStatus struct {
 	TCPAgeMS int64 `json:"tcp_reply_age_ms"`
 	UDPAgeMS int64 `json:"udp_reply_age_ms"`
 	StableMS int64 `json:"stable_ms"`
+	// Since process start. A loss counts when a healthy path stops replying;
+	// time before the first reply is unhealthy.
+	HealthyTotalMS     int64  `json:"healthy_total_ms"`
+	UnhealthyTotalMS   int64  `json:"unhealthy_total_ms"`
+	UnavailableCount   uint64 `json:"unavailable_count"`
+	LastUnavailableAge int64  `json:"last_unavailable_age_ms"`
+	LastOutageMS       int64  `json:"last_outage_ms"`
+	LastCause          string `json:"last_unavailable_cause,omitempty"`
 }
 type recoveryStatus struct {
 	Enabled           bool                  `json:"enabled"`
@@ -34,7 +42,13 @@ func (r *recoveryClient) snapshot(now time.Time) *recoveryStatus {
 		return max(0, now.Sub(t).Milliseconds())
 	}
 	for id, h := range r.health {
-		s.Paths[id] = recoveryPathStatus{Healthy: h.healthy, TCPAgeMS: age(h.lastTCP), UDPAgeMS: age(h.lastUDP), StableMS: age(h.since)}
+		h.account(now) // a copy: the open interval is added to this report only
+		s.Paths[id] = recoveryPathStatus{
+			Healthy: h.healthy, TCPAgeMS: age(h.lastTCP), UDPAgeMS: age(h.lastUDP), StableMS: age(h.since),
+			HealthyTotalMS: h.healthyTotal.Milliseconds(), UnhealthyTotalMS: h.unhealthyTotal.Milliseconds(),
+			UnavailableCount: h.unavailableCount, LastUnavailableAge: age(h.unavailableAt),
+			LastOutageMS: h.lastOutage(now).Milliseconds(), LastCause: h.unavailableCause,
+		}
 	}
 	return s
 }

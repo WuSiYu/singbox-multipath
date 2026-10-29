@@ -306,8 +306,15 @@ func (r *recoveryClient) runPolicy() {
 			r.mu.Unlock()
 			return
 		}
+		var lost, recovered [][]any
 		for id := range r.health {
-			r.health[id].refresh(now, r.timeout, r.delay)
+			h := &r.health[id]
+			switch h.refresh(now, r.timeout, r.delay) {
+			case healthLost:
+				lost = append(lost, []any{"multipath leg", id, " (", r.o.tags[id], ") unavailable: ", h.staleReplies(now)})
+			case healthRecovered:
+				recovered = append(recovered, []any{"multipath leg", id, " (", r.o.tags[id], ") healthy again after ", h.lastOutage(now).Round(100 * time.Millisecond), " unavailable"})
+			}
 		}
 		r.tcpChoice = recoveryChoice(r.tcpChoice, 0, r.health, now, r.delay)
 		r.udpChoice = recoveryChoice(r.udpChoice, r.preferredUDP, r.health, now, r.delay)
@@ -332,6 +339,14 @@ func (r *recoveryClient) runPolicy() {
 		r.mu.Unlock()
 		for _, c := range packets {
 			c.expire(now)
+		}
+		// One line per health change; the sessions' own leg losses that it
+		// causes are logged at debug level.
+		for _, event := range lost {
+			r.o.logger.Warn(event...)
+		}
+		for _, event := range recovered {
+			r.o.logger.Info(event...)
 		}
 		if changed {
 			r.o.logger.Info("multipath recovery: TCP leg", r.tcpPath(), " UDP leg", r.policy.udp.Load(), " usable_mask=", mask)

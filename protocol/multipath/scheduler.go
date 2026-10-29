@@ -27,7 +27,7 @@ func (c *mpCore) pumpLoop() {
 		if c.cfg.Recovery != nil {
 			for _, leg := range c.availableLegs() {
 				if !c.cfg.Recovery.allows(leg.id) {
-					c.legFailed(leg, legFailureReadData, errors.New("multipath path declared unavailable by shared health check"))
+					c.legFailed(leg, legFailureReadData, errPathUnavailable)
 				}
 			}
 		}

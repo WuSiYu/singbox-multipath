@@ -123,3 +123,51 @@ func TestStatusRequiresSameSessionBooster(t *testing.T) {
 		})
 	}
 }
+
+// Health reporting counts the loss of a healthy path, names the reply that
+// went stale and splits time between healthy and unhealthy; the startup wait
+// is unhealthy time but no loss.
+func TestRecoveryHealthReportsOutages(t *testing.T) {
+	const timeout, delay = 5 * time.Second, 30 * time.Second
+	start := time.Now()
+	at := func(d time.Duration) time.Time { return start.Add(d) }
+	var health [2]recoveryHealth
+	h := &health[0]
+	if h.refresh(start, timeout, delay) != healthUnchanged {
+		t.Fatal("startup without replies is not a loss")
+	}
+	h.lastTCP, h.lastUDP = at(time.Second), at(time.Second)
+	if h.refresh(at(time.Second), timeout, delay) != healthUnchanged || !h.healthy {
+		t.Fatal("first health is not a recovery")
+	}
+	h.lastTCP, h.lastUDP = at(8500*time.Millisecond), at(3*time.Second)
+	if h.refresh(at(9*time.Second), timeout, delay) != healthLost {
+		t.Fatal("stale UDP reply did not end health")
+	}
+	if h.unavailableCount != 1 || h.unavailableCause != "udp" {
+		t.Fatalf("loss: count=%d cause=%q", h.unavailableCount, h.unavailableCause)
+	}
+	if got, want := h.staleReplies(at(9*time.Second)), "no UDP reply for 6s, TCP reply 500ms ago"; got != want {
+		t.Fatalf("stale replies %q, want %q", got, want)
+	}
+	if h.refresh(at(10*time.Second), timeout, delay) != healthUnchanged || h.unavailableCount != 1 {
+		t.Fatal("an ongoing loss was counted again")
+	}
+	h.lastTCP, h.lastUDP = at(11*time.Second), at(11*time.Second)
+	if h.refresh(at(11*time.Second), timeout, delay) != healthRecovered {
+		t.Fatal("recovery was not reported")
+	}
+	r := &recoveryClient{health: health}
+	path := r.snapshot(at(13 * time.Second)).Paths[0]
+	want := recoveryPathStatus{
+		Healthy: true, TCPAgeMS: 2000, UDPAgeMS: 2000, StableMS: 2000,
+		HealthyTotalMS: 10000, UnhealthyTotalMS: 3000, UnavailableCount: 1,
+		LastUnavailableAge: 4000, LastOutageMS: 2000, LastCause: "udp",
+	}
+	if path != want {
+		t.Fatalf("path status\n got %+v\nwant %+v", path, want)
+	}
+	if health[1].unavailableCount != 0 || r.snapshot(at(13 * time.Second)).Paths[1].LastUnavailableAge != -1 {
+		t.Fatal("an unused path reported a loss")
+	}
+}

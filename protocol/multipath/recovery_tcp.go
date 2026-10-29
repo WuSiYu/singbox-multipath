@@ -2,6 +2,7 @@ package multipath
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync/atomic"
 	"time"
@@ -189,6 +190,12 @@ func (o *Outbound) dialSession(ctx context.Context, destination M.Socksaddr) (ne
 func (o *Outbound) maintainLeg(core *mpCore, session [16]byte, id byte, destination string, confirmed *atomic.Bool, createDeadline time.Time, status *statusSession) {
 	backoff := time.Duration(0)
 	for !core.isDone() && o.ctx.Err() == nil {
+		if core.isClosing() {
+			// Shutdown closes the legs before it reports done. None of that
+			// is a leg loss, and the session needs no new leg.
+			<-core.Done()
+			return
+		}
 		if leg := core.getLeg(id); leg != nil {
 			attached := time.Now()
 			select {
@@ -200,8 +207,7 @@ func (o *Outbound) maintainLeg(core *mpCore, session [16]byte, id byte, destinat
 				return
 			}
 			if core.isClosing() {
-				<-core.Done()
-				return
+				continue
 			}
 			if time.Since(attached) >= legBackoffMax {
 				backoff = 0
@@ -209,7 +215,11 @@ func (o *Outbound) maintainLeg(core *mpCore, session [16]byte, id byte, destinat
 			if id == 1 {
 				status.setLeg1Phase(leg1PhaseRetrying)
 			}
-			o.logger.WarnContext(core.ctx, "multipath leg", id, " lost (", leg.closeErr, "); reconnecting via ", o.tags[id])
+			if errors.Is(leg.closeErr, errPathUnavailable) {
+				o.logger.DebugContext(core.ctx, "multipath leg", id, " closed by the shared health check; reconnecting via ", o.tags[id])
+			} else {
+				o.logger.WarnContext(core.ctx, "multipath leg", id, " lost (", leg.closeErr, "); reconnecting via ", o.tags[id])
+			}
 			continue
 		}
 		if !confirmed.Load() && time.Now().After(createDeadline) {
@@ -260,6 +270,17 @@ func (o *Outbound) maintainLeg(core *mpCore, session [16]byte, id byte, destinat
 		}
 		reason, rejected := helloRejectReasonFromError(err)
 		if rejected && reason == helloRejectSessionUnavailable && confirmed.Load() {
+			// The server has ended the session. Its session close, which says
+			// why, may still be on the way over the other leg.
+			if other := core.getLeg(1 - id); other != nil {
+				timer := time.NewTimer(peerCloseGrace)
+				select {
+				case <-core.Done():
+				case <-other.Done():
+				case <-timer.C:
+				}
+				timer.Stop()
+			}
 			core.peerSessionClosed(err)
 			return
 		}
@@ -284,6 +305,9 @@ func (o *Outbound) maintainLeg(core *mpCore, session [16]byte, id byte, destinat
 const (
 	legBackoffMin = time.Second
 	legBackoffMax = 30 * time.Second
+	// peerCloseGrace bounds the wait for a session close that may trail a
+	// join rejected because the server has already ended the session.
+	peerCloseGrace = 2 * time.Second
 )
 
 // nextLegBackoff doubles the redial interval up to legBackoffMax. Failover

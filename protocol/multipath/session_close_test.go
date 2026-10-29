@@ -3,8 +3,10 @@ package multipath
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -193,54 +195,75 @@ func TestMaintainLegIgnoresSessionShutdown(t *testing.T) {
 }
 
 // A confirmed session that the server reports as unavailable has ended there;
-// the leg manager closes the local session instead of retrying forever.
+// the leg manager closes the local session instead of retrying forever. The
+// server's session close, which names why, may trail the rejection over the
+// other leg; the application reads that reason when it arrives in time.
 func TestMaintainLegEndsSessionClosedByServer(t *testing.T) {
-	core, appConn := newCore(context.Background(), testCoreConfig())
-	t.Cleanup(func() { appConn.Close() })
-	primaryConn, primaryPeer := net.Pipe()
-	if _, err := core.addLeg(0, primaryConn, nil); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { primaryPeer.Close() })
-	go func() { _, _ = io.Copy(io.Discard, primaryPeer) }()
+	for _, trailing := range []bool{false, true} {
+		core, appConn := newCore(context.Background(), testCoreConfig())
+		primaryConn, primaryPeer := net.Pipe()
+		if _, err := core.addLeg(0, primaryConn, nil); err != nil {
+			t.Fatal(err)
+		}
+		go func() { _, _ = io.Copy(io.Discard, primaryPeer) }()
 
-	var dialCount atomic.Uint64
-	secondary := &tfoMatrixChild{
-		tag: "secondary",
-		dial: func(context.Context) (net.Conn, error) {
-			dialCount.Add(1)
-			clientConn, serverConn := net.Pipe()
-			go func() {
-				defer serverConn.Close()
-				if _, err := readHello(serverConn); err == nil {
-					_ = writeHelloResponse(serverConn, helloResponse{Status: helloStatusRejected, RejectReason: helloRejectSessionUnavailable})
-				}
-			}()
-			return clientConn, nil
-		},
-	}
-	outbound := &Outbound{
-		ctx:              context.Background(),
-		logger:           L.NOP(),
-		tags:             []string{"primary", secondary.tag},
-		children:         []adapter.Outbound{nil, secondary},
-		handshakeTimeout: time.Second,
-		cfg:              testCoreConfig(),
-	}
-	var confirmed atomic.Bool
-	confirmed.Store(true)
-	done := make(chan struct{})
-	go func() {
-		outbound.maintainLeg(core, [16]byte{1}, 1, "example.com:443", &confirmed, time.Now().Add(time.Second), nil)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("leg manager kept retrying a closed session")
-	}
-	if !core.isDone() || dialCount.Load() != 1 {
-		t.Fatalf("closed session: done=%v dials=%d", core.isDone(), dialCount.Load())
+		var dialCount atomic.Uint64
+		rejected := make(chan struct{})
+		secondary := &tfoMatrixChild{
+			tag: "secondary",
+			dial: func(context.Context) (net.Conn, error) {
+				dialCount.Add(1)
+				clientConn, serverConn := net.Pipe()
+				go func() {
+					defer serverConn.Close()
+					if _, err := readHello(serverConn); err == nil {
+						_ = writeHelloResponse(serverConn, helloResponse{Status: helloStatusRejected, RejectReason: helloRejectSessionUnavailable})
+						close(rejected)
+					}
+				}()
+				return clientConn, nil
+			},
+		}
+		outbound := &Outbound{
+			ctx:              context.Background(),
+			logger:           L.NOP(),
+			tags:             []string{"primary", secondary.tag},
+			children:         []adapter.Outbound{nil, secondary},
+			handshakeTimeout: time.Second,
+			cfg:              testCoreConfig(),
+		}
+		var confirmed atomic.Bool
+		confirmed.Store(true)
+		done := make(chan struct{})
+		go func() {
+			outbound.maintainLeg(core, [16]byte{1}, 1, "example.com:443", &confirmed, time.Now().Add(time.Second), nil)
+			close(done)
+		}()
+		<-rejected
+		if trailing {
+			time.Sleep(50 * time.Millisecond)
+			if core.isDone() {
+				t.Fatal("rejection ended the session before its trailing close")
+			}
+			if err := writeWireFrame(primaryPeer, wireFrame{typ: frameTypeSessionClose, closeReason: closeReasonEndpoint}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		select {
+		case <-done:
+		case <-time.After(peerCloseGrace + time.Second):
+			t.Fatal("leg manager kept retrying a closed session")
+		}
+		if !core.isDone() || dialCount.Load() != 1 {
+			t.Fatalf("closed session: done=%v dials=%d", core.isDone(), dialCount.Load())
+		}
+		_, err := appConn.Read(make([]byte, 1))
+		if want := "the server's connection to the destination failed"; trailing != strings.Contains(fmt.Sprint(err), want) {
+			t.Fatalf("trailing=%v: read %v", trailing, err)
+		}
+		appConn.Close()
+		primaryPeer.Close()
+		waitCoreRelease(t, core)
 	}
 }
 
