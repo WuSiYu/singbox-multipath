@@ -22,10 +22,11 @@ const (
 	frameTypeWindow          byte = 9
 	dataFrameHeaderSize           = 29 // type, DSN, path sequence, incarnation, payload size
 	controlFrameHeaderSize        = 9
-	flowFixedSize                 = 107 // type, flags, next, limit, seq, 2 path receipts, NACK count
-	flowNACKSize                  = 8   // start offset from next (u32), length (u32)
+	flowFixedSize                 = 28 // type, flags, next, limit, seq, leg count, NACK count: a frame without receipts
+	flowLegSize                   = 41 // leg id and its path receipt
+	flowNACKSize                  = 8  // start offset from next (u32), length (u32)
 	maxFlowNACKs                  = 4
-	maxFlowSize                   = flowFixedSize + maxFlowNACKs*flowNACKSize
+	maxFlowSize                   = flowFixedSize + maxLegs*flowLegSize + maxFlowNACKs*flowNACKSize
 	maxFramePayload               = 1 << 20
 	maxQueueBytes                 = 64 << 20
 	maxReorderBytes               = 512 << 20
@@ -42,9 +43,15 @@ var errCoreClosed = errors.New("multipath core closed")
 type flowMessage struct {
 	Next, Limit uint64
 	Seq         uint64
-	Paths       [2]stream.Receipt
+	Paths       [maxLegs]stream.Receipt
 	Flags       byte
 	NACKs       []stream.Range
+	// SACKs are ranges received above Next, acks the packets received on
+	// each leg in ackLegs (datagram_ack.go). Only datagram copies of
+	// feedback carry them (see encodeFlowSACKs); they apply in any order.
+	SACKs   []stream.Range
+	acks    *[maxLegs]pnAck
+	ackLegs byte
 }
 
 type wireFrame struct {
@@ -52,58 +59,88 @@ type wireFrame struct {
 	seq, pathSeq, generation uint64
 	data                     []byte
 	buffer                   *stream.Buffer
-	status                   senderStatus
+	status                   *senderStatus // sender status frames only: kept out of the queued value
 	flow                     flowMessage
 	replay                   bool
 	more                     bool // an incremental payload piece; only the last piece counts as a frame
 	closeReason              byte
 }
 
+// encodeFlow writes a feedback frame. Path receipts are listed only for the
+// legs that have one, each with its leg id.
 func encodeFlow(frame wireFrame) []byte {
 	nacks := frame.flow.NACKs[:min(len(frame.flow.NACKs), maxFlowNACKs)]
-	data := make([]byte, flowFixedSize+len(nacks)*flowNACKSize)
-	data[0], data[1] = frame.typ, frame.flow.Flags
-	values := []uint64{frame.flow.Next, frame.flow.Limit, frame.flow.Seq}
+	legs := 0
 	for _, path := range frame.flow.Paths {
-		values = append(values, path.Generation, path.Next, path.ReceivedAt, path.FirstNext, path.FirstReceivedAt)
+		if path.Generation != 0 {
+			legs++
+		}
 	}
-	for i, value := range values {
+	data := make([]byte, flowFixedSize+legs*flowLegSize+len(nacks)*flowNACKSize)
+	data[0], data[1] = frame.typ, frame.flow.Flags
+	for i, value := range []uint64{frame.flow.Next, frame.flow.Limit, frame.flow.Seq} {
 		binary.BigEndian.PutUint64(data[2+i*8:10+i*8], value)
 	}
-	data[flowFixedSize-1] = byte(len(nacks))
+	data[26] = byte(legs)
+	offset := 27
+	for id, path := range frame.flow.Paths {
+		if path.Generation == 0 {
+			continue
+		}
+		data[offset] = byte(id)
+		for i, value := range []uint64{path.Generation, path.Next, path.ReceivedAt, path.FirstNext, path.FirstReceivedAt} {
+			binary.BigEndian.PutUint64(data[offset+1+i*8:offset+9+i*8], value)
+		}
+		offset += flowLegSize
+	}
+	data[offset] = byte(len(nacks))
+	offset++
 	for i, r := range nacks {
-		offset := flowFixedSize + i*flowNACKSize
-		binary.BigEndian.PutUint32(data[offset:offset+4], uint32(r.Start-frame.flow.Next))
-		binary.BigEndian.PutUint32(data[offset+4:offset+8], uint32(r.End-r.Start))
+		at := offset + i*flowNACKSize
+		binary.BigEndian.PutUint32(data[at:at+4], uint32(r.Start-frame.flow.Next))
+		binary.BigEndian.PutUint32(data[at+4:at+8], uint32(r.End-r.Start))
 	}
 	return data
 }
 
-func readFlow(conn net.Conn) (flowMessage, error) {
+func readFlow(conn io.Reader) (flowMessage, error) {
 	var data [maxFlowSize - 1]byte
-	if _, err := io.ReadFull(conn, data[:flowFixedSize-1]); err != nil {
+	if _, err := io.ReadFull(conn, data[:26]); err != nil {
 		return flowMessage{}, err
 	}
 	message := flowMessage{Flags: data[0]}
 	if message.Flags & ^byte(flowFlagPressure) != 0 {
 		return message, errors.New("invalid multipath feedback flags")
 	}
-	values := []*uint64{&message.Next, &message.Limit, &message.Seq}
-	for i := range message.Paths {
-		p := &message.Paths[i]
-		values = append(values, &p.Generation, &p.Next, &p.ReceivedAt, &p.FirstNext, &p.FirstReceivedAt)
-	}
-	for i, value := range values {
+	for i, value := range []*uint64{&message.Next, &message.Limit, &message.Seq} {
 		*value = binary.BigEndian.Uint64(data[1+i*8 : 9+i*8])
 	}
-	count := int(data[flowFixedSize-2])
+	legs := int(data[25])
+	if legs > maxLegs {
+		return message, errors.New("invalid multipath feedback leg count")
+	}
+	entries := data[26 : 26+legs*flowLegSize+1]
+	if _, err := io.ReadFull(conn, entries); err != nil {
+		return message, err
+	}
+	for n := range legs {
+		entry := entries[n*flowLegSize : (n+1)*flowLegSize]
+		if entry[0] >= maxLegs {
+			return message, errors.New("invalid multipath feedback leg")
+		}
+		p := &message.Paths[entry[0]]
+		for i, value := range []*uint64{&p.Generation, &p.Next, &p.ReceivedAt, &p.FirstNext, &p.FirstReceivedAt} {
+			*value = binary.BigEndian.Uint64(entry[1+i*8 : 9+i*8])
+		}
+	}
+	count := int(entries[legs*flowLegSize])
 	if count > maxFlowNACKs {
 		return message, errors.New("invalid multipath feedback NACK count")
 	}
 	if count == 0 {
 		return message, nil
 	}
-	nacks := data[flowFixedSize-1 : flowFixedSize-1+count*flowNACKSize]
+	nacks := data[26+legs*flowLegSize+1 : 26+legs*flowLegSize+1+count*flowNACKSize]
 	if _, err := io.ReadFull(conn, nacks); err != nil {
 		return message, err
 	}
@@ -134,7 +171,10 @@ func writeWireFrame(conn net.Conn, frame wireFrame) error {
 		}
 	}
 	if frame.typ == frameTypeSenderStatus {
-		return writeSenderStatus(conn, frame.status)
+		if frame.status == nil {
+			return errors.New("missing multipath sender status")
+		}
+		return writeSenderStatus(conn, *frame.status)
 	}
 	if frame.typ == frameTypeWindow {
 		return writeAll(conn, encodeFlow(frame))
@@ -240,7 +280,9 @@ func readFrameData(conn net.Conn, scratch []byte, receive func(wireFrame) error)
 	case frameTypeWindow:
 		frame.flow, err = readFlow(conn)
 	case frameTypeSenderStatus:
-		frame.status, err = readSenderStatus(conn)
+		var status senderStatus
+		status, err = readSenderStatus(conn)
+		frame.status = &status
 	case frameTypeFIN, frameTypePing, frameTypePong:
 		if _, err = io.ReadFull(conn, header[1:9]); err == nil {
 			frame.seq = binary.BigEndian.Uint64(header[1:9])

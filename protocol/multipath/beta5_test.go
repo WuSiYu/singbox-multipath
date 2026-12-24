@@ -22,7 +22,7 @@ func readWireFrame(conn net.Conn, core *mpCore) (wireFrame, error) {
 
 func beta5Pair(t *testing.T, memory int64) (*mpCore, *mpCore, net.Conn, net.Conn, [2]net.Conn) {
 	t.Helper()
-	cfg := coreConfig{AggregationEnabled: true, FrameSize: 64 << 10, QueueFrames: 256, ReceiveWindowBytes: 8 << 20}
+	cfg := coreConfig{FrameSize: 64 << 10, QueueFrames: 256, ReceiveWindowBytes: 8 << 20}
 	cfg.Memory = newMemoryBudget(memory, false)
 	a, appA, err := newCoreWithError(context.Background(), cfg)
 	if err != nil {
@@ -58,8 +58,8 @@ func beta5Pair(t *testing.T, memory int64) (*mpCore, *mpCore, net.Conn, net.Conn
 			t.Fatal(err)
 		}
 	}
-	a.activate(activationInfo{Reason: activationReasonBytes})
-	b.activate(activationInfo{Reason: activationReasonBytes})
+	a.enterBulk(activationInfo{Reason: activationReasonQueue})
+	b.enterBulk(activationInfo{Reason: activationReasonQueue})
 	_ = appA.SetDeadline(time.Now().Add(10 * time.Second))
 	_ = appB.SetDeadline(time.Now().Add(10 * time.Second))
 	return a, b, appA, appB, transports
@@ -267,7 +267,7 @@ func TestBeta5MappingOverflowRejectedBeforeDelivery(t *testing.T) {
 }
 
 func TestBeta5LocalQueueIsNotAPathFlightLimit(t *testing.T) {
-	core, _ := newCore(context.Background(), coreConfig{AggregationEnabled: true, QueueFrames: 8})
+	core, _ := newCore(context.Background(), coreConfig{QueueFrames: 8})
 	defer core.Close()
 	core.active.Store(true)
 	leg := &mpLeg{id: 1, path: stream.Path{Generation: 1, Rate: 100 << 20, SRTT: time.Second}}
@@ -292,7 +292,7 @@ func TestBeta5LocalQueueIsNotAPathFlightLimit(t *testing.T) {
 }
 
 func TestPeerPressureDoesNotGatePaths(t *testing.T) {
-	core, _ := newCore(context.Background(), coreConfig{AggregationEnabled: true})
+	core, _ := newCore(context.Background(), coreConfig{})
 	defer core.Close()
 	core.active.Store(true)
 	primary := &mpLeg{id: 0}
@@ -335,7 +335,7 @@ func (c *beta5HeldConn) Write(data []byte) (int, error) {
 }
 
 func TestBeta5HeldSecondaryWriterDoesNotOwnACKedBuffer(t *testing.T) {
-	cfg := coreConfig{AggregationEnabled: true, FrameSize: 64 << 10, QueueFrames: 256, Memory: newMemoryBudget(64<<20, false)}
+	cfg := coreConfig{FrameSize: 64 << 10, QueueFrames: 256, Memory: newMemoryBudget(64<<20, false)}
 	a, appA := newCore(context.Background(), cfg)
 	cfg.Memory = newMemoryBudget(64<<20, false)
 	b, appB := newCore(context.Background(), cfg)
@@ -348,7 +348,7 @@ func TestBeta5HeldSecondaryWriterDoesNotOwnACKedBuffer(t *testing.T) {
 	held := &beta5HeldConn{Conn: left, hold: make(chan struct{}), entered: make(chan struct{})}
 	_, _ = a.addLeg(1, held, nil)
 	_, _ = b.addLeg(1, right, nil)
-	a.activate(activationInfo{Reason: activationReasonBytes})
+	a.enterBulk(activationInfo{Reason: activationReasonQueue})
 	payload := bytes.Repeat([]byte("stalled-secondary"), 128*1024)
 	_ = appA.SetDeadline(time.Now().Add(8 * time.Second))
 	_ = appB.SetDeadline(time.Now().Add(8 * time.Second))

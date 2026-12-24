@@ -86,8 +86,8 @@ func TestRecoveryPolicyStopsAfterClose(t *testing.T) {
 	}
 	now := time.Now()
 	// Healthy paths change the usable mask on the first policy iteration.
-	r.health[0].lastTCP, r.health[0].lastUDP = now, now
-	r.health[1].lastTCP, r.health[1].lastUDP = now, now
+	r.health[0].last, r.udpHealth[0].last = now, now
+	r.health[1].last, r.udpHealth[1].last = now, now
 
 	r.mu.Lock()
 	result := make(chan any, 1)

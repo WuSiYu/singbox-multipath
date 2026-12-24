@@ -21,7 +21,7 @@ func BenchmarkCoreTCPThroughput(b *testing.B) {
 			defer left.Close()
 			defer right.Close()
 			if legs == 2 {
-				left.activate(activationInfo{Reason: activationReasonBytes})
+				left.enterBulk(activationInfo{Reason: activationReasonQueue})
 			}
 			for id := 0; id < legs; id++ {
 				listener, err := net.Listen("tcp", "127.0.0.1:0")

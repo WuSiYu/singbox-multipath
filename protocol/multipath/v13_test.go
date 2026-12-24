@@ -103,7 +103,7 @@ func TestLeg0LossKeepsSession(t *testing.T) {
 		connectTestLeg(t, left, right, 0, a0, b0)
 		a1, b1 := net.Pipe()
 		connectTestLeg(t, left, right, 1, a1, b1)
-		left.activate(activationInfo{Reason: activationReasonBytes})
+		left.enterBulk(activationInfo{Reason: activationReasonQueue})
 		payload := flowPayload(512 << 10)
 		written := flowSend(app, payload, true)
 		go func() {
@@ -128,9 +128,12 @@ func TestLeg0LossKeepsSession(t *testing.T) {
 	})
 }
 
-// Before activation new data use leg0; once leg0 is gone they move to leg1.
+// With leg1 a backup, new data use leg0; once leg0 is stale or gone they
+// move to leg1.
 func TestPreferredDataLegFallsBackToLeg1(t *testing.T) {
-	core, _ := newCore(context.Background(), testCoreConfig())
+	cfg := testCoreConfig()
+	cfg.FullMask = 1
+	core, _ := newCore(context.Background(), cfg)
 	defer core.Close()
 	primary, secondary := &mpLeg{id: 0}, &mpLeg{id: 1}
 	primary.ready.Store(true)
@@ -140,8 +143,14 @@ func TestPreferredDataLegFallsBackToLeg1(t *testing.T) {
 	core.legsMu.Lock()
 	core.legs[0], core.legs[1] = primary, secondary
 	core.legsMu.Unlock()
-	if got := core.choosePathLocked(1024); got != primary || core.dataModeLocked() != 1 {
-		t.Fatal("pre-activation data must use leg0")
+	defer func() {
+		core.legsMu.Lock()
+		delete(core.legs, 0)
+		delete(core.legs, 1)
+		core.legsMu.Unlock()
+	}()
+	if got := core.choosePathLocked(1024); got != primary || core.dataModeLocked() != dataModeBulk {
+		t.Fatal("data must use leg0")
 	}
 	primary.path.Stale = true
 	if got := core.choosePathLocked(1024); got != secondary || dataModeName(core.dataModeLocked()) != "failover" {
@@ -153,9 +162,6 @@ func TestPreferredDataLegFallsBackToLeg1(t *testing.T) {
 	if got := core.choosePathLocked(1024); got != secondary {
 		t.Fatal("missing leg0 must hand new data to leg1")
 	}
-	core.legsMu.Lock()
-	delete(core.legs, 1)
-	core.legsMu.Unlock()
 }
 
 func TestSessionEndsAfterLegsAbsent(t *testing.T) {

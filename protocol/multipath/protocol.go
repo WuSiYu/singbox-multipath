@@ -18,7 +18,7 @@ var (
 )
 
 const (
-	helloVersion      byte = 14
+	helloVersion      byte = 16 // equal legs with per-direction modes
 	helloFlagStatus   byte = 1 << 0
 	helloFlagRecovery byte = 1 << 1
 	helloFlagControl  byte = 1 << 2
@@ -33,11 +33,12 @@ const (
 	helloStatusOK       byte = 0
 	helloStatusRejected byte = 1
 
-	helloHeaderSize    = 55 + sessionPolicySize
+	helloHeaderSize    = 57 + sessionPolicySize
 	responseHeaderSize = 42
 )
 
 type helloMessage struct {
+	Version       byte // protocol version spoken; zero means helloVersion
 	Session       [16]byte
 	LegID         uint8
 	RequestStatus bool
@@ -48,11 +49,23 @@ type helloMessage struct {
 	Recovery      bool
 	Control       bool
 	Create        bool
-	RecoveryEpoch uint64
-	RecoveryMask  byte
-	RecoveryUDP   byte
+	RecoveryState recoveryState
 	// PSK authenticates an outgoing hello; it is never sent.
 	PSK string
+	// Clock gives an authenticated hello's timestamp: sing-box's NTP time
+	// when the configuration has it, else (nil) the system clock.
+	Clock *helloClock
+}
+
+// helloClock is a time source; a pointer keeps helloMessage comparable.
+type helloClock struct{ now func() time.Time }
+
+// newHelloClock is now as a helloClock, nil when now is nil.
+func newHelloClock(now func() time.Time) *helloClock {
+	if now == nil {
+		return nil
+	}
+	return &helloClock{now: now}
 }
 
 // helloAuth is the authentication carried by a received hello.
@@ -64,6 +77,7 @@ type helloAuth struct {
 }
 
 type helloResponse struct {
+	Version      byte // protocol version answered; zero means helloVersion
 	Status       byte
 	PolicyDigest [32]byte
 	FrameSize    uint32
@@ -133,9 +147,9 @@ func (r helloRejectReason) String() string {
 	case helloRejectPolicy:
 		return "invalid multipath session policy"
 	case helloRejectVersion:
-		return "unsupported protocol version (both endpoints must use v14)"
+		return "unsupported protocol version (both endpoints must use v16)"
 	case helloRejectAuthentication:
-		return "authentication failed (check psk on both endpoints)"
+		return "authentication failed (check psk on both endpoints, and that their clocks differ by less than 2 minutes)"
 	default:
 		return "invalid rejection reason"
 	}
@@ -155,15 +169,14 @@ func encodeHelloHeader(message helloMessage) ([helloHeaderSize]byte, error) {
 	if message.FrameSize == 0 || message.FrameSize > maxFramePayload {
 		return header, errors.New("invalid multipath frame size")
 	}
-	if message.Control {
-		if message.Policy != (sessionPolicy{}) || message.FrameSize != 1 {
-			return header, errors.New("invalid control policy")
-		}
-	} else if err := message.Policy.validate(int(message.FrameSize)); err != nil {
+	if err := message.Policy.validate(max(int(message.FrameSize), 1024)); err != nil {
 		return header, err
 	}
+	if message.Control && message.FrameSize != 1 {
+		return header, errors.New("invalid control hello")
+	}
 	policy := message.Policy.encode()
-	copy(header[55:], policy[:])
+	copy(header[57:], policy[:])
 	copy(header[0:4], helloMagic[:])
 	header[4] = helloVersion
 	header[5] = message.LegID
@@ -183,8 +196,9 @@ func encodeHelloHeader(message helloMessage) ([helloHeaderSize]byte, error) {
 		header[6] |= helloFlagAuth
 	}
 	copy(header[29:45], message.Group[:])
-	binary.BigEndian.PutUint64(header[45:53], message.RecoveryEpoch)
-	header[53], header[54] = message.RecoveryMask, message.RecoveryUDP
+	state := message.RecoveryState
+	binary.BigEndian.PutUint64(header[45:53], state.epoch)
+	header[53], header[54], header[55], header[56] = state.mask, state.udpMask, state.udp, state.udpDown
 	copy(header[7:23], message.Session[:])
 	binary.BigEndian.PutUint32(header[23:27], message.FrameSize)
 	binary.BigEndian.PutUint16(header[27:29], uint16(len(message.Destination)))
@@ -196,12 +210,17 @@ func encodeHello(message helloMessage) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	encoded := make([]byte, 0, helloHeaderSize+len(message.Destination)+helloAuthSize)
-	encoded = append(encoded, header[:]...)
+	raw := header[:]
+	encoded := make([]byte, 0, len(raw)+len(message.Destination)+helloAuthSize)
+	encoded = append(encoded, raw...)
 	encoded = append(encoded, message.Destination...)
 	if message.PSK != "" {
 		var auth [8 + 16]byte
-		binary.BigEndian.PutUint64(auth[:8], uint64(time.Now().Unix()))
+		now := time.Now
+		if message.Clock != nil {
+			now = message.Clock.now
+		}
+		binary.BigEndian.PutUint64(auth[:8], uint64(now().Unix()))
 		if _, err = rand.Read(auth[8:]); err != nil {
 			return nil, err
 		}
@@ -250,11 +269,12 @@ func readHelloWithAuth(conn net.Conn) (helloMessage, *helloAuth, error) {
 	if header[4] != helloVersion {
 		return message, nil, &helloVersionError{version: header[4]}
 	}
-	if _, err := io.ReadFull(conn, header[7:]); err != nil {
+	headerSize := helloHeaderSize
+	if _, err := io.ReadFull(conn, header[7:headerSize]); err != nil {
 		return message, nil, err
 	}
 	var policyErr error
-	message.Policy, policyErr = decodeSessionPolicy(header[55:])
+	message.Policy, policyErr = decodeSessionPolicy(header[57:headerSize])
 	if policyErr != nil {
 		return message, nil, policyErr
 	}
@@ -267,12 +287,11 @@ func readHelloWithAuth(conn net.Conn) (helloMessage, *helloAuth, error) {
 	message.Control = header[6]&helloFlagControl != 0
 	message.Create = header[6]&helloFlagCreate != 0
 	copy(message.Group[:], header[29:45])
-	message.RecoveryEpoch = binary.BigEndian.Uint64(header[45:53])
-	message.RecoveryMask, message.RecoveryUDP = header[53], header[54]
-	if message.RecoveryMask > 3 || message.RecoveryUDP > 1 {
+	message.RecoveryState = recoveryState{epoch: binary.BigEndian.Uint64(header[45:53]), mask: header[53], udpMask: header[54], udp: header[55], udpDown: header[56]}
+	if !message.RecoveryState.valid() {
 		return message, nil, errors.New("invalid recovery policy")
 	}
-	if !message.Recovery && (message.Control || message.Group != [16]byte{} || message.RecoveryEpoch != 0 || message.RecoveryMask != 0 || message.RecoveryUDP != 0) {
+	if !message.Recovery && (message.Control || message.Group != [16]byte{} || message.RecoveryState != recoveryState{}) {
 		return message, nil, errors.New("invalid multipath recovery flags")
 	}
 	copy(message.Session[:], header[7:23])
@@ -280,12 +299,11 @@ func readHelloWithAuth(conn net.Conn) (helloMessage, *helloAuth, error) {
 	if message.FrameSize == 0 || message.FrameSize > maxFramePayload {
 		return message, nil, errors.New("invalid multipath hello frame size")
 	}
-	if message.Control {
-		if message.Policy != (sessionPolicy{}) || message.FrameSize != 1 {
-			return message, nil, errors.New("invalid control policy")
-		}
-	} else if err := message.Policy.validate(int(message.FrameSize)); err != nil {
+	if err := message.Policy.validate(max(int(message.FrameSize), 1024)); err != nil {
 		return message, nil, err
+	}
+	if message.Control && message.FrameSize != 1 {
+		return message, nil, errors.New("invalid control hello")
 	}
 	length := int(binary.BigEndian.Uint16(header[27:29]))
 	if length <= 0 {
@@ -296,14 +314,14 @@ func readHelloWithAuth(conn net.Conn) (helloMessage, *helloAuth, error) {
 	if authenticated {
 		size += helloAuthSize
 	}
-	buffer := make([]byte, helloHeaderSize+size)
-	copy(buffer, header[:])
-	if _, err := io.ReadFull(conn, buffer[helloHeaderSize:]); err != nil {
+	buffer := make([]byte, headerSize+size)
+	copy(buffer, header[:headerSize])
+	if _, err := io.ReadFull(conn, buffer[headerSize:]); err != nil {
 		return message, nil, err
 	}
-	message.Destination = string(buffer[helloHeaderSize : helloHeaderSize+length])
+	message.Destination = string(buffer[headerSize : headerSize+length])
 	if authenticated {
-		raw := buffer[helloHeaderSize+length:]
+		raw := buffer[headerSize+length:]
 		auth = &helloAuth{signed: buffer[:len(buffer)-sha256.Size], mac: raw[24:], time: time.Unix(int64(binary.BigEndian.Uint64(raw[:8])), 0)}
 		copy(auth.nonce[:], raw[8:24])
 	}
@@ -345,6 +363,9 @@ func writeHelloResponse(conn net.Conn, response helloResponse) error {
 	var header [responseHeaderSize]byte
 	copy(header[0:4], responseMagic[:])
 	header[4] = helloVersion
+	if response.Version != 0 {
+		header[4] = response.Version
+	}
 	header[5] = response.Status
 	binary.BigEndian.PutUint32(header[6:10], value)
 	copy(header[10:], response.PolicyDigest[:])

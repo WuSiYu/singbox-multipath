@@ -9,8 +9,8 @@ import (
 )
 
 const (
-	senderStatusSchemaVersion byte = 4
-	senderStatusPayloadSize        = 372
+	senderStatusSchemaVersion byte = 6                     // leg modes, copies
+	senderStatusPayloadSize        = 4 + (25+13*maxLegs)*8 // largest payload
 	senderStatusHeaderSize         = 3
 
 	senderStatusFlagActive byte = 1 << iota
@@ -23,12 +23,12 @@ type senderStatus struct {
 	DataMode                 uint64
 	SendBufferLimit          uint64
 	ReceiveWindowLimit       uint64
-	LegDeliveryRate          [2]uint64
-	LegDeliveryRTT           [2]uint64
-	LegMinimumRTT            [2]uint64
-	LegPipeline              [2]uint64 // in-flight limit
-	LegOutstanding           [2]uint64 // bytes in flight
-	UnsentLimit              uint64    // current effective limits
+	LegDeliveryRate          [maxLegs]uint64
+	LegDeliveryRTT           [maxLegs]uint64
+	LegMinimumRTT            [maxLegs]uint64
+	LegPipeline              [maxLegs]uint64 // in-flight limit
+	LegOutstanding           [maxLegs]uint64 // bytes in flight
+	UnsentLimit              uint64          // current effective limits
 	HistoryLimit             uint64
 	OpportunisticEvents      uint64
 	TailEvents               uint64
@@ -36,12 +36,12 @@ type senderStatus struct {
 	Sequence                 uint64
 	Flags                    byte
 	LogicalTX                uint64
-	LegTX                    [2]uint64
-	LegTXFrames              [2]uint64
-	LegBacklog               [2]uint64
-	LegWriting               [2]uint64
-	LegWriteBlockedNanos     [2]uint64
-	LegPeakBacklog           [2]uint64
+	LegTX                    [maxLegs]uint64
+	LegTXFrames              [maxLegs]uint64
+	LegBacklog               [maxLegs]uint64
+	LegWriting               [maxLegs]uint64
+	LegWriteBlockedNanos     [maxLegs]uint64
+	LegPeakBacklog           [maxLegs]uint64
 	SendBufferBytes          uint64
 	ReplayPeakBytes          uint64
 	FallbackBytes            uint64
@@ -54,7 +54,10 @@ type senderStatus struct {
 	MemoryPeakUsed           uint64
 	MemoryPressureEvents     uint64
 	MemoryBackpressureEvents uint64
-	LegFailures              [2]uint64
+	LegFailures              [maxLegs]uint64
+	LegCopyTX                [maxLegs]uint64 // redundant copies of small flows
+	BulkEntries              uint64
+	BulkExits                uint64
 	LastFailureLeg           byte
 	LastFailureStage         byte
 }
@@ -93,8 +96,19 @@ func senderStatusStage(code byte) legFailureStage {
 	}
 }
 
-func encodeSenderStatus(status senderStatus) [senderStatusPayloadSize]byte {
-	var payload [senderStatusPayloadSize]byte
+// senderStatusSize is the payload of a sender status covering legs legs.
+func senderStatusSize(legs int) int { return 4 + (25+13*legs)*8 }
+
+// encodeSenderStatus writes per-leg values for the legs that have any, at
+// least two (variable length).
+func encodeSenderStatus(status senderStatus) []byte {
+	legs := 2
+	for id := 2; id < maxLegs; id++ {
+		if status.LegTX[id] != 0 || status.LegOutstanding[id] != 0 || status.LegFailures[id] != 0 {
+			legs = id + 1
+		}
+	}
+	payload := make([]byte, senderStatusSize(legs))
 	payload[0] = senderStatusSchemaVersion
 	payload[1] = status.Flags
 	payload[2] = status.LastFailureLeg
@@ -106,49 +120,45 @@ func encodeSenderStatus(status senderStatus) [senderStatusPayloadSize]byte {
 	}
 	put(status.Sequence)
 	put(status.LogicalTX)
-	for _, values := range [][2]uint64{
-		status.LegTX,
-		status.LegTXFrames,
-		status.LegBacklog,
-		status.LegWriting,
-		status.LegWriteBlockedNanos,
-		status.LegPeakBacklog,
-		status.LegDeliveryRate,
-		status.LegDeliveryRTT,
-		status.LegMinimumRTT,
-		status.LegPipeline,
-		status.LegOutstanding,
-	} {
-		put(values[0])
-		put(values[1])
+	put(uint64(legs))
+	for _, values := range senderStatusLegArrays(&status) {
+		for id := range legs {
+			put(values[id])
+		}
 	}
-	for _, value := range []uint64{
-		status.SendBufferBytes,
-		status.ReplayPeakBytes,
-		status.FallbackBytes,
-		status.FallbackFrames,
-		status.FallbackEvents,
-		status.ReplayTimeouts,
-		status.BackpressureEvents,
-		status.BackpressureNanos,
-		status.MemoryUsed,
-		status.MemoryPeakUsed,
-		status.MemoryPressureEvents,
-		status.MemoryBackpressureEvents,
-		status.LegFailures[0],
-		status.LegFailures[1],
-		status.DataMode, status.SendBufferLimit, status.ReceiveWindowLimit,
-		status.UnsentLimit, status.HistoryLimit,
-		status.OpportunisticEvents, status.TailEvents, status.TailBytes,
-	} {
-		put(value)
+	for _, value := range senderStatusScalars(&status) {
+		put(*value)
+	}
+	for id := range legs {
+		put(status.LegFailures[id])
 	}
 	return payload
 }
 
+func senderStatusLegArrays(status *senderStatus) []*[maxLegs]uint64 {
+	return []*[maxLegs]uint64{
+		&status.LegTX, &status.LegTXFrames, &status.LegBacklog, &status.LegWriting,
+		&status.LegWriteBlockedNanos, &status.LegPeakBacklog, &status.LegDeliveryRate,
+		&status.LegDeliveryRTT, &status.LegMinimumRTT, &status.LegPipeline, &status.LegOutstanding,
+		&status.LegCopyTX,
+	}
+}
+
+func senderStatusScalars(status *senderStatus) []*uint64 {
+	return []*uint64{
+		&status.SendBufferBytes, &status.ReplayPeakBytes, &status.FallbackBytes, &status.FallbackFrames,
+		&status.FallbackEvents, &status.ReplayTimeouts, &status.BackpressureEvents, &status.BackpressureNanos,
+		&status.MemoryUsed, &status.MemoryPeakUsed, &status.MemoryPressureEvents, &status.MemoryBackpressureEvents,
+		&status.DataMode, &status.SendBufferLimit, &status.ReceiveWindowLimit,
+		&status.UnsentLimit, &status.HistoryLimit,
+		&status.OpportunisticEvents, &status.TailEvents, &status.TailBytes,
+		&status.BulkEntries, &status.BulkExits,
+	}
+}
+
 func decodeSenderStatus(payload []byte) (senderStatus, error) {
 	var status senderStatus
-	if len(payload) != senderStatusPayloadSize || payload[0] != senderStatusSchemaVersion {
+	if len(payload) < senderStatusSize(1) || payload[0] != senderStatusSchemaVersion {
 		return status, errors.New("invalid multipath sender status")
 	}
 	status.Flags = payload[1]
@@ -162,55 +172,31 @@ func decodeSenderStatus(payload []byte) (senderStatus, error) {
 	}
 	status.Sequence = read()
 	status.LogicalTX = read()
-	arrays := []*[2]uint64{
-		&status.LegTX,
-		&status.LegTXFrames,
-		&status.LegBacklog,
-		&status.LegWriting,
-		&status.LegWriteBlockedNanos,
-		&status.LegPeakBacklog,
-		&status.LegDeliveryRate,
-		&status.LegDeliveryRTT,
-		&status.LegMinimumRTT,
-		&status.LegPipeline,
-		&status.LegOutstanding,
+	legs := read()
+	if legs == 0 || legs > maxLegs || len(payload) != senderStatusSize(int(legs)) {
+		return status, errors.New("invalid multipath sender status length")
 	}
-	for _, values := range arrays {
-		values[0] = read()
-		values[1] = read()
+	for _, values := range senderStatusLegArrays(&status) {
+		for id := range legs {
+			values[id] = read()
+		}
 	}
-	values := []*uint64{
-		&status.SendBufferBytes,
-		&status.ReplayPeakBytes,
-		&status.FallbackBytes,
-		&status.FallbackFrames,
-		&status.FallbackEvents,
-		&status.ReplayTimeouts,
-		&status.BackpressureEvents,
-		&status.BackpressureNanos,
-		&status.MemoryUsed,
-		&status.MemoryPeakUsed,
-		&status.MemoryPressureEvents,
-		&status.MemoryBackpressureEvents,
-		&status.LegFailures[0],
-		&status.LegFailures[1],
-		&status.DataMode, &status.SendBufferLimit, &status.ReceiveWindowLimit,
-		&status.UnsentLimit, &status.HistoryLimit,
-		&status.OpportunisticEvents, &status.TailEvents, &status.TailBytes,
-	}
-	for _, value := range values {
+	for _, value := range senderStatusScalars(&status) {
 		*value = read()
+	}
+	for id := range legs {
+		status.LegFailures[id] = read()
 	}
 	return status, nil
 }
 
 func writeSenderStatus(conn net.Conn, status senderStatus) error {
 	payload := encodeSenderStatus(status)
-	var frame [senderStatusHeaderSize + senderStatusPayloadSize]byte
+	frame := make([]byte, senderStatusHeaderSize+len(payload))
 	frame[0] = frameTypeSenderStatus
-	binary.BigEndian.PutUint16(frame[1:3], senderStatusPayloadSize)
-	copy(frame[senderStatusHeaderSize:], payload[:])
-	return writeAll(conn, frame[:])
+	binary.BigEndian.PutUint16(frame[1:3], uint16(len(payload)))
+	copy(frame[senderStatusHeaderSize:], payload)
+	return writeAll(conn, frame)
 }
 
 func readSenderStatus(conn net.Conn) (senderStatus, error) {
@@ -218,14 +204,15 @@ func readSenderStatus(conn net.Conn) (senderStatus, error) {
 	if _, err := io.ReadFull(conn, length[:]); err != nil {
 		return senderStatus{}, err
 	}
-	if binary.BigEndian.Uint16(length[:]) != senderStatusPayloadSize {
+	size := int(binary.BigEndian.Uint16(length[:]))
+	if size < senderStatusSize(1) || size > senderStatusPayloadSize {
 		return senderStatus{}, errors.New("invalid multipath sender status length")
 	}
-	var payload [senderStatusPayloadSize]byte
-	if _, err := io.ReadFull(conn, payload[:]); err != nil {
+	payload := make([]byte, size)
+	if _, err := io.ReadFull(conn, payload); err != nil {
 		return senderStatus{}, err
 	}
-	return decodeSenderStatus(payload[:])
+	return decodeSenderStatus(payload)
 }
 
 type peerSenderStatus struct {
@@ -233,7 +220,7 @@ type peerSenderStatus struct {
 	receivedAt time.Time
 	// legSentAt is when a report last showed the peer's bytes on a leg
 	// advance; a leg idle since then keeps its last, outdated estimates.
-	legSentAt [2]time.Time
+	legSentAt [maxLegs]time.Time
 }
 
 type legRTTSnapshot struct {
@@ -268,6 +255,8 @@ func (c *mpCore) buildSenderStatus(now time.Time) senderStatus {
 		OpportunisticEvents: c.opportunisticE.Load(),
 		TailEvents:          c.tailE.Load(),
 		TailBytes:           c.tailB.Load(),
+		BulkEntries:         c.bulkEntries.Load(),
+		BulkExits:           c.bulkExits.Load(),
 	}
 	if c.active.Load() {
 		status.Flags |= senderStatusFlagActive
@@ -279,6 +268,7 @@ func (c *mpCore) buildSenderStatus(now time.Time) senderStatus {
 	for index := range status.LegTX {
 		status.LegTX[index] = c.legCounters[index].txBytes.Load()
 		status.LegTXFrames[index] = c.legCounters[index].txFrames.Load()
+		status.LegCopyTX[index] = c.legCounters[index].copyBytes.Load()
 		status.LegPeakBacklog[index] = uint64(max(0, c.legPeak[index].Load()))
 		leg := c.getLeg(uint8(index))
 		if leg == nil {
@@ -323,6 +313,13 @@ func (c *mpCore) replayBytesSnapshot() int64 {
 	return bytes
 }
 
+// An unchanged sender status is repeated every senderStatusRepeat; the
+// peer counts it current for senderStatusFresh.
+const (
+	senderStatusRepeat = 10 * time.Second
+	senderStatusFresh  = senderStatusRepeat + 2*time.Second
+)
+
 func (c *mpCore) queueSenderStatus(now time.Time, force bool) bool {
 	if !c.cfg.SendStatus {
 		return false
@@ -337,7 +334,7 @@ func (c *mpCore) queueSenderStatus(now time.Time, force bool) bool {
 	comparable.Sequence = 0
 	previous := c.lastStatus
 	previous.Sequence = 0
-	if !force && comparable == previous && now.Sub(c.lastStatusAt) < 10*time.Second {
+	if !force && comparable == previous && now.Sub(c.lastStatusAt) < senderStatusRepeat {
 		c.statusMu.Unlock()
 		return false
 	}
@@ -346,7 +343,7 @@ func (c *mpCore) queueSenderStatus(now time.Time, force bool) bool {
 	c.lastStatus = status
 	c.lastStatusAt = now
 	c.statusMu.Unlock()
-	return leg0.queueLatestTelemetry(wireFrame{typ: frameTypeSenderStatus, status: status})
+	return leg0.queueLatestTelemetry(wireFrame{typ: frameTypeSenderStatus, status: &status})
 }
 
 func (c *mpCore) nextSenderStatus(now time.Time) senderStatus {
@@ -389,7 +386,8 @@ func (c *mpCore) scheduleProbes(now time.Time) {
 		interval = 2 * time.Second
 	}
 	for index := range c.probePending {
-		if index == 1 && !c.active.Load() && c.legCounters[1].txBytes.Load() == 0 && c.legCounters[1].rxBytes.Load() == 0 {
+		// Backups may be metered: they are probed only while carrying data.
+		if c.txMode(uint8(index)) == legModeBackup && c.legCounters[index].txBytes.Load() == 0 {
 			continue
 		}
 		pending := c.probePending[index]
@@ -417,7 +415,7 @@ func (c *mpCore) scheduleProbes(now time.Time) {
 }
 
 func (c *mpCore) markProbeSent(legID uint8, probeID uint64, sentAt time.Time) {
-	if legID > 1 {
+	if legID >= maxLegs || probeID == 0 { // 0: a liveness ping (retireIfSilent)
 		return
 	}
 	c.probeMu.Lock()
@@ -430,7 +428,7 @@ func (c *mpCore) markProbeSent(legID uint8, probeID uint64, sentAt time.Time) {
 }
 
 func (c *mpCore) cancelProbe(legID uint8, probeID uint64) {
-	if legID > 1 {
+	if legID >= maxLegs {
 		return
 	}
 	c.probeMu.Lock()
@@ -441,7 +439,7 @@ func (c *mpCore) cancelProbe(legID uint8, probeID uint64) {
 }
 
 func (c *mpCore) cancelLegProbe(legID uint8) {
-	if legID > 1 {
+	if legID >= maxLegs {
 		return
 	}
 	c.probeMu.Lock()
@@ -450,7 +448,7 @@ func (c *mpCore) cancelLegProbe(legID uint8) {
 }
 
 func (c *mpCore) handlePong(legID uint8, probeID uint64, receivedAt time.Time) {
-	if legID > 1 {
+	if legID >= maxLegs || probeID == 0 {
 		return
 	}
 	c.probeMu.Lock()
@@ -484,9 +482,12 @@ func (c *mpCore) handlePong(legID uint8, probeID uint64, receivedAt time.Time) {
 	stats.Total += rtt
 	stats.Samples++
 	c.probeMu.Unlock()
+	if c.cfg.OnLegRTT != nil {
+		c.cfg.OnLegRTT(legID, rtt)
+	}
 }
 
-func (c *mpCore) rttSnapshot() [2]legRTTSnapshot {
+func (c *mpCore) rttSnapshot() [maxLegs]legRTTSnapshot {
 	c.probeMu.Lock()
 	stats := c.probeRTT
 	c.probeMu.Unlock()

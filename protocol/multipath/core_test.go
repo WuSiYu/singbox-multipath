@@ -61,8 +61,6 @@ func (c *delayedWriteConn) Write(buffer []byte) (int, error) {
 
 func testCoreConfig() coreConfig {
 	return coreConfig{
-		AggregationEnabled:  true,
-		ActivationOnQueue:   true,
 		FrameSize:           4 * 1024,
 		QueueFrames:         64,
 		QueueBytes:          256 * 1024,
@@ -96,95 +94,34 @@ func closeTestWrite(t *testing.T, conn net.Conn) {
 	}
 }
 
-type leg1ActiveEvent struct {
-	info      activationInfo
-	reconnect bool
+type bulkEvent struct {
+	info activationInfo
+	bulk bool
 }
 
-func TestCoreLeg1ActiveNotification(t *testing.T) {
+func TestCoreOnBulkNotification(t *testing.T) {
 	cfg := testCoreConfig()
-	cfg.ActivationAfterBytes = 1
-	events := make(chan leg1ActiveEvent, 3)
-	cfg.OnLeg1Active = func(info activationInfo, reconnect bool) {
-		events <- leg1ActiveEvent{info: info, reconnect: reconnect}
+	cfg.SmallRate, cfg.BulkFallback = 1<<20, true
+	events := make(chan bulkEvent, 3)
+	cfg.OnBulk = func(info activationInfo, bulk bool) {
+		events <- bulkEvent{info: info, bulk: bulk}
 	}
 	core, _ := newCore(context.Background(), cfg)
 	defer core.Close()
-
-	firstCoreConn, firstPeerConn := net.Pipe()
-	firstLeg, err := core.addLeg(1, firstCoreConn, nil)
-	if err != nil {
-		t.Fatal(err)
+	trigger := activationInfo{Reason: activationReasonThroughput, ThresholdBytesPS: 1 << 20}
+	core.enterBulk(trigger)
+	if event := <-events; event.info != trigger || !event.bulk {
+		t.Fatalf("unexpected bulk event: %+v", event)
 	}
-	defer firstPeerConn.Close()
-	select {
-	case <-events:
-		t.Fatal("leg1 was reported before activation")
-	default:
-	}
-
-	trigger := activationInfo{
-		Reason:           activationReasonThroughput,
-		WindowBytes:      16 << 20,
-		RateBytesPS:      20_000_000,
-		ThresholdBytesPS: 15_000_000,
-		Elapsed:          time.Second,
-	}
-	core.activate(trigger)
-	firstEvent := <-events
-	if firstEvent.info != trigger || firstEvent.reconnect {
-		t.Fatalf("unexpected first leg1 event: %+v", firstEvent)
-	}
-	core.notifyLeg1Active()
+	core.enterBulk(trigger)
 	select {
 	case event := <-events:
-		t.Fatalf("duplicate leg1 notification: %+v", event)
+		t.Fatalf("duplicate bulk notification: %+v", event)
 	default:
 	}
-
-	core.legFailed(firstLeg, legFailureReadData, net.ErrClosed)
-	<-firstLeg.readerDone
-	<-firstLeg.writerDone
-	secondCoreConn, secondPeerConn := net.Pipe()
-	defer secondPeerConn.Close()
-	if _, err = core.addLeg(1, secondCoreConn, nil); err != nil {
-		t.Fatal(err)
-	}
-	secondEvent := <-events
-	if secondEvent.info != trigger || !secondEvent.reconnect {
-		t.Fatalf("unexpected reconnected leg1 event: %+v", secondEvent)
-	}
-}
-
-func TestCoreLeg1ActiveNotificationWaitsForLeg(t *testing.T) {
-	cfg := testCoreConfig()
-	cfg.ActivationAfterBytes = 1
-	events := make(chan leg1ActiveEvent, 1)
-	cfg.OnLeg1Active = func(info activationInfo, reconnect bool) {
-		events <- leg1ActiveEvent{info: info, reconnect: reconnect}
-	}
-	core, _ := newCore(context.Background(), cfg)
-	defer core.Close()
-	trigger := activationInfo{
-		Reason:         activationReasonBytes,
-		CurrentBytes:   4096,
-		ThresholdBytes: 1024,
-	}
-	core.activate(trigger)
-	select {
-	case <-events:
-		t.Fatal("leg1 was reported before it joined")
-	default:
-	}
-
-	coreConn, peerConn := net.Pipe()
-	defer peerConn.Close()
-	if _, err := core.addLeg(1, coreConn, nil); err != nil {
-		t.Fatal(err)
-	}
-	event := <-events
-	if event.info != trigger || event.reconnect {
-		t.Fatalf("unexpected delayed leg1 event: %+v", event)
+	core.exitBulk()
+	if event := <-events; event.bulk || core.active.Load() || core.bulkExits.Load() != 1 {
+		t.Fatalf("unexpected small event: %+v", event)
 	}
 }
 
@@ -236,35 +173,20 @@ func TestActivationInfoString(t *testing.T) {
 		expected string
 	}{
 		{
-			name: "bytes",
-			info: activationInfo{
-				Reason:         activationReasonBytes,
-				CurrentBytes:   2048,
-				ThresholdBytes: 1024,
-			},
-			expected: "reason=bytes current_bytes=2048 threshold_bytes=1024",
+			name:     "throughput",
+			info:     activationInfo{Reason: activationReasonThroughput, ThresholdBytesPS: 3_000_000},
+			expected: "reason=throughput small_flow_mbps=24.00",
 		},
 		{
-			name: "throughput",
+			name: "queue",
 			info: activationInfo{
-				Reason:           activationReasonThroughput,
-				WindowBytes:      16 << 20,
-				RateBytesPS:      17_100_000,
-				ThresholdBytesPS: 15_000_000,
-				Elapsed:          time.Second,
-			},
-			expected: "reason=throughput measured_mbps=136.80 threshold_mbps=120.00 window=1s window_bytes=16777216",
-		},
-		{
-			name: "leg0 queue",
-			info: activationInfo{
-				Reason:           activationReasonLeg0Queue,
+				Reason:           activationReasonQueue,
 				BacklogBytes:     13 << 20,
 				QueueBytes:       16 << 20,
 				Elapsed:          time.Second,
 				RequiredDuration: time.Second,
 			},
-			expected: "reason=leg0_queue backlog_bytes=13631488 queue_bytes=16777216 ratio=81.2% duration=1s required_duration=1s",
+			expected: "reason=queue backlog_bytes=13631488 queue_bytes=16777216 ratio=81.2% duration=1s required_duration=1s",
 		},
 	}
 	for _, test := range tests {
@@ -276,34 +198,11 @@ func TestActivationInfoString(t *testing.T) {
 	}
 }
 
-func TestActivationAfterBytesMinRate(t *testing.T) {
-	cfg := testCoreConfig()
-	cfg.ActivationAfterBytes = 2 << 20
-	cfg.ActivationAfterBytesMinBytesPS = 8 << 20
-	cfg.ActivationWindow = time.Second
-
-	if _, ok := activationAfterBytes(cfg, 2<<20, 0, time.Second); ok {
-		t.Fatal("activation should wait for the minimum rate")
-	}
-	info, ok := activationAfterBytes(cfg, 10<<20, 0, time.Second)
-	if !ok {
-		t.Fatal("activation should pass the minimum rate")
-	}
-	if info.RateBytesPS != 10<<20 || info.MinRateBytesPS != 8<<20 || info.Elapsed != time.Second {
-		t.Fatalf("unexpected activation info: %+v", info)
-	}
-
-	cfg.ActivationAfterBytesMinBytesPS = 0
-	if _, ok = activationAfterBytes(cfg, 2<<20, 0, 0); !ok {
-		t.Fatal("activation without a minimum rate should keep the old immediate behavior")
-	}
-}
-
 func TestCoreHalfClosePreservesTail(t *testing.T) {
 	left, leftApp := newCore(context.Background(), testCoreConfig())
 	right, rightApp := newCore(context.Background(), testCoreConfig())
-	left.activate(activationInfo{Reason: activationReasonBytes})
-	right.activate(activationInfo{Reason: activationReasonBytes})
+	left.enterBulk(activationInfo{Reason: activationReasonQueue})
+	right.enterBulk(activationInfo{Reason: activationReasonQueue})
 	defer left.Close()
 	defer right.Close()
 	leg0Left, leg0Right := net.Pipe()
@@ -336,8 +235,8 @@ func TestCoreHalfClosePreservesTail(t *testing.T) {
 func TestCoreBidirectionalHalfClose(t *testing.T) {
 	left, leftApp := newCore(context.Background(), testCoreConfig())
 	right, rightApp := newCore(context.Background(), testCoreConfig())
-	left.activate(activationInfo{Reason: activationReasonBytes})
-	right.activate(activationInfo{Reason: activationReasonBytes})
+	left.enterBulk(activationInfo{Reason: activationReasonQueue})
+	right.enterBulk(activationInfo{Reason: activationReasonQueue})
 	defer left.Close()
 	defer right.Close()
 	leg0Left, leg0Right := net.Pipe()
@@ -377,9 +276,10 @@ func TestCoreBidirectionalHalfClose(t *testing.T) {
 	}
 }
 
+// A flow never touches a backup leg while the other leg works.
 func TestCoreSmallFlowUsesOnlyLeg0(t *testing.T) {
 	cfg := testCoreConfig()
-	cfg.ActivationAfterBytes = 1 << 20
+	cfg.FullMask = 1
 	left, leftApp := newCore(context.Background(), cfg)
 	right, rightApp := newCore(context.Background(), cfg)
 	defer left.Close()
@@ -431,11 +331,14 @@ func TestTrafficSavingLeg1FailureFallsBackToLeg0(t *testing.T) {
 
 func testCoreLeg1FailureFallsBackToLeg0(t *testing.T, saving bool) {
 	cfg := testCoreConfig()
-	cfg.Leg0TrafficSaving = saving
+	if saving {
+		// leg0 carries small flows only: bulk data use leg1 alone.
+		cfg.FullMask, cfg.SmallMask, cfg.SmallRate = 2, 1, 1<<20
+	}
 	left, leftApp := newCore(context.Background(), cfg)
 	right, rightApp := newCore(context.Background(), cfg)
-	left.activate(activationInfo{Reason: activationReasonBytes})
-	right.activate(activationInfo{Reason: activationReasonBytes})
+	left.enterBulk(activationInfo{Reason: activationReasonQueue})
+	right.enterBulk(activationInfo{Reason: activationReasonQueue})
 	defer left.Close()
 	defer right.Close()
 	leg0Left, leg0Right := net.Pipe()
@@ -499,12 +402,15 @@ func TestTrafficSavingLeg1StallFallsBackToLeg0(t *testing.T) {
 
 func testCoreLeg1StallFallsBackToLeg0(t *testing.T, saving bool) {
 	cfg := testCoreConfig()
-	cfg.Leg0TrafficSaving = saving
+	if saving {
+		// leg0 carries small flows only: bulk data use leg1 alone.
+		cfg.FullMask, cfg.SmallMask, cfg.SmallRate = 2, 1, 1<<20
+	}
 	cfg.PathStallTimeoutMin = 100 * time.Millisecond
 	left, leftApp := newCore(context.Background(), cfg)
 	right, rightApp := newCore(context.Background(), cfg)
-	left.activate(activationInfo{Reason: activationReasonBytes})
-	right.activate(activationInfo{Reason: activationReasonBytes})
+	left.enterBulk(activationInfo{Reason: activationReasonQueue})
+	right.enterBulk(activationInfo{Reason: activationReasonQueue})
 	defer left.Close()
 	defer right.Close()
 	leg0Left, leg0Right := net.Pipe()

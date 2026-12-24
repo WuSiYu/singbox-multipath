@@ -110,7 +110,7 @@ func TestApplicationCloseDrainsAcrossTransientLegs(t *testing.T) {
 					cfg.Memory = newMemoryBudget(1<<20, false)
 					right, peer := newCore(context.Background(), cfg)
 					defer closeFlowCores(left, right)
-					left.activate(activationInfo{Reason: activationReasonBytes})
+					left.enterBulk(activationInfo{Reason: activationReasonQueue})
 					for id := uint8(0); id < 2; id++ {
 						a, b := net.Pipe()
 						var out net.Conn = a

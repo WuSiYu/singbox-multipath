@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	N "github.com/sagernet/sing/common/network"
@@ -25,6 +26,7 @@ type clientFastOpenConn struct {
 	startOnce         sync.Once
 	startDone         chan struct{}
 	startErr          error
+	helloAt           atomic.Int64 // monoNanos when the hello left, zero before
 }
 
 func newClientFastOpenConn(conn net.Conn, message helloMessage, handshakeDeadline time.Time) (*clientFastOpenConn, error) {
@@ -53,6 +55,7 @@ func (c *clientFastOpenConn) start(payload []byte) (bool, error) {
 	started := false
 	c.startOnce.Do(func() {
 		started = true
+		c.helloAt.Store(max(1, monoNanos(time.Now())))
 		c.startErr = c.writeInitial(payload)
 		close(c.startDone)
 	})
@@ -84,6 +87,8 @@ func (c *clientFastOpenConn) writeInitial(payload []byte) error {
 	if err := writeAll(c.Conn, initial); err != nil {
 		return err
 	}
+	// A child that connects on its first write has a socket only now.
+	setLegLowWatermark(c.Conn)
 	if !deadlineSet {
 		if err := c.Conn.SetDeadline(c.handshakeDeadline); err != nil {
 			return err
@@ -110,11 +115,31 @@ func (c *clientFastOpenConn) writeInitialFrame(frame wireFrame) (bool, error) {
 		return false, nil
 	}
 	encoded, err := encodeWireFrame(frame)
+	if errors.Is(err, errNoInitialEncoding) {
+		// A control frame first, as on a joining leg that has no data to
+		// carry: the hello goes alone, then the frame as usual.
+		if _, err = c.start(nil); err != nil {
+			return true, err
+		}
+		return false, nil
+	}
 	if err != nil {
 		return true, err
 	}
 	return c.start(encoded)
 }
+
+// errNoInitialEncoding marks a frame that cannot travel with the hello.
+var errNoInitialEncoding = errors.New("unknown multipath frame type")
+
+// Upstream and ReaderReplaceable let N.CastReader reach the child
+// connection (setLegLowWatermark); reads pass through unchanged. Writes do
+// not: the first one carries the hello.
+func (c *clientFastOpenConn) Upstream() any           { return c.Conn }
+func (c *clientFastOpenConn) ReaderReplaceable() bool { return true }
+
+// CloseWrite half-closes the child connection at session shutdown.
+func (c *clientFastOpenConn) CloseWrite() error { return closeWrite(c.Conn) }
 
 func (c *clientFastOpenConn) Write(payload []byte) (int, error) {
 	started, err := c.start(payload)
@@ -165,7 +190,7 @@ func encodeWireFrame(frame wireFrame) ([]byte, error) {
 	case frameTypeReset:
 		return []byte{frame.typ}, nil
 	default:
-		return nil, errors.New("unknown multipath frame type")
+		return nil, errNoInitialEncoding
 	}
 }
 

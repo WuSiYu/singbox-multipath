@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -20,10 +21,12 @@ type recoveryServerGroup struct {
 	i              *Inbound
 	id             [16]byte
 	policy         recoveryPolicy
+	dgState        datagramLegState  // per-leg datagram round trips, loss and the client's reports
+	pacers         [maxLegs]legPacer // the sessions' datagrams per leg (datagram_pacer.go)
 	mu             sync.Mutex
-	controls       [2]net.Conn
-	sources        [2]M.Socksaddr
-	sourceSequence [2]uint64
+	controls       [maxLegs]net.Conn
+	sources        [maxLegs]M.Socksaddr
+	sourceSequence [maxLegs]uint64
 	packets        map[[16]byte]*recoveryPacketConn
 	closedPackets  map[[16]byte]time.Time
 	closedTCP      map[[16]byte]time.Time
@@ -31,6 +34,7 @@ type recoveryServerGroup struct {
 	lastSeen       time.Time
 	lease          time.Duration
 	closed         bool
+	udpPolicy      directionPolicy // download policy of the latest control hello
 }
 
 func (i *Inbound) recoveryGroup(id [16]byte) *recoveryServerGroup {
@@ -41,7 +45,7 @@ func (i *Inbound) recoveryGroup(id [16]byte) *recoveryServerGroup {
 
 func (i *Inbound) serveRecoveryControl(conn net.Conn, h helloMessage, onClose N.CloseHandlerFunc) {
 	if !h.Recovery || h.Group == [16]byte{} || h.Group != h.Session || h.Create || h.FrameSize != 1 {
-		i.rejectHello(conn, onClose, helloRejectSessionMismatch, errors.New("invalid multipath recovery control hello"))
+		i.rejectHello(conn, onClose, helloRejectSessionMismatch, errors.New("invalid multipath recovery control hello"), h.Version)
 		return
 	}
 	i.recoveryMu.Lock()
@@ -49,10 +53,11 @@ func (i *Inbound) serveRecoveryControl(conn net.Conn, h helloMessage, onClose N.
 	if g == nil {
 		if i.recoveryClosed || !i.cfg.Memory.reservePage(32768, true) {
 			i.recoveryMu.Unlock()
-			i.rejectHello(conn, onClose, helloRejectLegUnavailable, errMemoryLimit)
+			i.rejectHello(conn, onClose, helloRejectLegUnavailable, errMemoryLimit, h.Version)
 			return
 		}
 		g = &recoveryServerGroup{i: i, id: h.Group, packets: make(map[[16]byte]*recoveryPacketConn), closedPackets: make(map[[16]byte]time.Time), closedTCP: make(map[[16]byte]time.Time), lastSeen: time.Now(), lease: 2 * time.Minute}
+		g.initPacers()
 		i.recoveryGroups[h.Group] = g
 	}
 	i.recoveryMu.Unlock()
@@ -64,6 +69,7 @@ func (i *Inbound) serveRecoveryControl(conn net.Conn, h helloMessage, onClose N.
 	}
 	previous := g.controls[h.LegID]
 	g.controls[h.LegID] = conn
+	g.udpPolicy = h.Policy.Download
 	g.mu.Unlock()
 	if previous != nil {
 		previous.Close()
@@ -79,7 +85,7 @@ func (i *Inbound) serveRecoveryControl(conn net.Conn, h helloMessage, onClose N.
 			onClose(nil)
 		}
 	}()
-	if err := writeHelloResponse(conn, helloResponse{Status: helloStatusOK, FrameSize: 1, PolicyDigest: h.Policy.digest()}); err != nil {
+	if err := writeHelloResponse(conn, helloResponse{Status: helloStatusOK, FrameSize: 1, PolicyDigest: h.Policy.digest(), Version: h.Version}); err != nil {
 		return
 	}
 	var queries recoverySessionQueries
@@ -93,14 +99,15 @@ func (i *Inbound) serveRecoveryControl(conn net.Conn, h helloMessage, onClose N.
 			return
 		}
 		lease = time.Duration(binary.BigEndian.Uint64(message[18:26]))
-		if lease < 2*time.Minute || lease > 2*time.Hour || message[16] > 3 || message[17] > 1 || binary.BigEndian.Uint32(message[26:]) != 0 {
+		state := recoveryState{epoch: binary.BigEndian.Uint64(message[8:16]), mask: message[16], udp: message[17], udpMask: message[26], udpDown: message[27]}
+		if lease < 2*time.Minute || lease > 2*time.Hour || !state.valid() || binary.BigEndian.Uint16(message[28:]) != 0 {
 			return
 		}
 		g.mu.Lock()
 		g.lease = lease
 		g.lastSeen = time.Now()
 		g.mu.Unlock()
-		g.policy.update(binary.BigEndian.Uint64(message[8:16]), message[16], message[17])
+		g.policy.update(state)
 		g.releaseAbsentSessions(queries, absent)
 		queries = g.sessionQueries()
 		if err := writeRecoveryResponse(conn, message, queries); err != nil {
@@ -143,7 +150,7 @@ func (i *Inbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 	if !known {
 		return
 	}
-	g.policy.update(d.epoch, d.mask, d.path)
+	g.policy.update(d.state)
 	switch d.kind {
 	case recoveryUDPPing:
 		d.kind = recoveryUDPPong
@@ -157,12 +164,114 @@ func (i *Inbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 		if c != nil {
 			c.Close()
 		}
+	case recoveryUDPSegment, recoveryUDPAck, recoveryUDPParity:
+		g.i.access.Lock()
+		session := g.i.sessions[d.session]
+		g.i.access.Unlock()
+		if session == nil || session.group != g {
+			return
+		}
+		switch d.kind {
+		case recoveryUDPSegment:
+			session.core.receiveDatagram(d.leg, d.counter, d.seq, int(d.offset), int(d.total), d.data)
+		case recoveryUDPParity:
+			session.core.receiveParity(d.leg, d.counter, d.seq, int(d.offset), int(d.total), d.data)
+		default:
+			session.core.receiveDatagramFeedback(d.data)
+		}
 	}
+}
+
+// datagramLegs is the legs on which datagram copies of TCP sessions
+// (small_flow_datagrams) can go now: the client's UDP works on them and
+// their native address is known.
+func (g *recoveryServerGroup) datagramLegs() byte {
+	state := g.policy.snapshot()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var legs byte
+	for id := byte(0); id < maxLegs; id++ {
+		if state.udpMask&(1<<id) != 0 && g.sources[id].IsValid() && !g.closed {
+			legs |= 1 << id
+		}
+	}
+	return legs
+}
+
+// sendSession sends a datagram of a TCP session's data, parity or feedback
+// with packet number pn on leg, through the leg's pacer, and reports
+// whether it was queued.
+func (g *recoveryServerGroup) sendSession(session [16]byte, kind, leg byte, pn uint32, seq uint64, index, total uint16, data []byte) bool {
+	state := g.policy.snapshot()
+	g.mu.Lock()
+	source := g.sources[leg%maxLegs]
+	closed := g.closed
+	g.mu.Unlock()
+	if closed || leg >= maxLegs || state.udpMask&(1<<leg) == 0 || !source.IsValid() {
+		return false
+	}
+	d := recoveryDatagram{kind: kind, leg: leg, group: g.id, session: session, state: state, counter: pn, seq: seq, offset: index, total: total, data: data}
+	return g.writePaced(leg, d, source) == nil
+}
+
+// datagramPaths is what the server's sessions send by: each leg's loss and
+// round trip as the group's sessions measured them.
+func (g *recoveryServerGroup) datagramPaths() [maxLegs]datagramPath {
+	var paths [maxLegs]datagramPath
+	for id := range paths {
+		paths[id].loss, _ = g.dgState.lossEstimate(id)
+		paths[id].rtt = g.dgState.rtt[id].get().srtt
+	}
+	return paths
+}
+
+var errPacerFull = errors.New("multipath datagram pacer full")
+
+// initPacers sets each leg's pacer up to write to the listener's socket at
+// the rate the client reports for the leg.
+func (g *recoveryServerGroup) initPacers() {
+	for id := range g.pacers {
+		g.pacers[id].init(func() float64 {
+			// The client counts what arrived; what the leg lost was sent too.
+			loss, _ := g.dgState.lossEstimate(id)
+			return g.dgState.peerBurstRate(id, time.Now()) / (1 - min(loss, 0.5))
+		}, func(p []byte, to netip.AddrPort) error {
+			conn := g.i.listener.UDPConn()
+			if conn == nil {
+				return net.ErrClosed
+			}
+			_, err := conn.WriteToUDPAddrPort(p, to)
+			return err
+		})
+	}
+}
+
+// writePaced writes a session datagram on leg id through its pacer.
+func (g *recoveryServerGroup) writePaced(id byte, d recoveryDatagram, source M.Socksaddr) error {
+	if g.i.listener.UDPConn() == nil || !source.IsIP() {
+		return g.writeTo(d, source)
+	}
+	p, err := d.encode()
+	if err != nil {
+		return err
+	}
+	if !g.pacers[id].send(p, source.AddrPort()) {
+		return errPacerFull
+	}
+	return nil
 }
 
 func (g *recoveryServerGroup) writeTo(d recoveryDatagram, source M.Socksaddr) error {
 	p, err := d.encode()
 	if err != nil {
+		return err
+	}
+	// Written to the socket directly: the listener's packet writer queues
+	// 64 datagrams for all clients and silently drops the rest, which a
+	// burst of copies (fragments times legs) or of relay replies overflows,
+	// taking challenge replies with it.
+	if conn := g.i.listener.UDPConn(); conn != nil && source.IsIP() {
+		_, err = conn.WriteToUDPAddrPort(p, source.AddrPort())
 		return err
 	}
 	return g.i.listener.PacketWriter().WritePacket(buf.As(p), source)
@@ -187,10 +296,12 @@ func (g *recoveryServerGroup) receive(d recoveryDatagram, source M.Socksaddr) {
 			return
 		}
 		var err error
+		duplicate := newDuplicateBudget(g.udpPolicy.SmallBytesPS, g.udpPolicy.BulkFallback)
+		active := g.udpPolicy.activeMask()
 		c, err = newRecoveryPacketConn(d.session, g.i.cfg.Memory, func(reply recoveryDatagram) error {
 			reply.group = g.id
-			reply.epoch, reply.mask, reply.path = g.policy.snapshot()
-			reply.leg = reply.path
+			reply.state = g.policy.snapshot()
+			reply.leg = reply.state.udpDown
 			g.mu.Lock()
 			address := g.sources[reply.leg]
 			closed := g.closed
@@ -203,6 +314,19 @@ func (g *recoveryServerGroup) receive(d recoveryDatagram, source M.Socksaddr) {
 			}
 			// An outer send error does not destroy the target-side UDP socket.
 			_ = g.writeTo(reply, address)
+			// A small association's replies also go on the other usable
+			// legs carrying small flows.
+			if legs := duplicateLegs(reply.leg, reply.state.udpMask, active); len(legs) > 0 && duplicate.allow(len(reply.data)) {
+				for _, leg := range legs {
+					g.mu.Lock()
+					other := g.sources[leg]
+					g.mu.Unlock()
+					if other.IsValid() {
+						reply.leg = leg
+						_ = g.writeTo(reply, other)
+					}
+				}
+			}
 			return nil
 		}, func() {
 			g.mu.Lock()
@@ -211,7 +335,7 @@ func (g *recoveryServerGroup) receive(d recoveryDatagram, source M.Socksaddr) {
 				g.closedPackets[d.session] = time.Now()
 			}
 			closed := g.closed
-			path := byte(g.policy.udp.Load())
+			path := byte(g.policy.udpDown.Load())
 			address := g.sources[path]
 			g.mu.Unlock()
 			if !closed && address.IsValid() {
@@ -223,6 +347,7 @@ func (g *recoveryServerGroup) receive(d recoveryDatagram, source M.Socksaddr) {
 			g.mu.Unlock()
 			return
 		}
+		c.duplicate = duplicate
 		g.packets[d.session] = c
 		created = true
 	}
@@ -241,6 +366,9 @@ func (g *recoveryServerGroup) close() {
 		return
 	}
 	g.closed = true
+	for id := range g.pacers {
+		g.pacers[id].close()
+	}
 	recordBytes := int64(len(g.closedPackets)+len(g.packets)+len(g.closedTCP)) * 128
 	var packets []*recoveryPacketConn
 	for _, c := range g.packets {
@@ -317,7 +445,7 @@ func (i *Inbound) recoveryMaintenance(ctx context.Context) {
 			g.mu.Unlock()
 			for _, c := range packets {
 				c.expire(now)
-				if now.Sub(time.Unix(0, c.lastActivity.Load())) >= 5*time.Minute {
+				if now.Sub(monoTime(c.lastActivity.Load())) >= 5*time.Minute {
 					c.Close()
 				}
 			}

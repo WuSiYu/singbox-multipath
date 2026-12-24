@@ -301,7 +301,7 @@ func TestSecondaryAttachEndpointAttribution(t *testing.T) {
 			cfg:              testCoreConfig(),
 		}
 		status := newOutboundStatus("", outboundStatusConfig{})
-		session := status.addSession([16]byte{1}, "example.com:443", core, leg1PhaseConnecting)
+		session := status.addSession([16]byte{1}, "example.com:443", core)
 		var confirmed atomic.Bool
 		confirmed.Store(true)
 		done := make(chan struct{})
@@ -359,8 +359,18 @@ func TestLegBackoff(t *testing.T) {
 			t.Fatalf("backoff %v, want %v", got, want)
 		}
 	}
-	if nextLegBackoff(time.Minute, true) != 250*time.Millisecond {
-		t.Fatal("failover sessions rely on shared health checks and retry quickly")
+	// Failover sessions start quickly (shared health checks gate the
+	// attempts) but back off when the server keeps refusing a join.
+	backoff, got = 0, nil
+	for range 7 {
+		backoff = nextLegBackoff(backoff, true)
+		got = append(got, backoff)
+	}
+	want = []time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second, 4 * time.Second, 5 * time.Second, 5 * time.Second}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("failover backoff %v, want %v", got, want)
+		}
 	}
 }
 

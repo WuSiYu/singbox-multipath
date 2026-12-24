@@ -129,7 +129,7 @@ func TestFlowTinyWindowSurvivesPartialBooster(t *testing.T) {
 				left, app := newCore(context.Background(), flowTestConfig())
 				right, peerApp := newCore(context.Background(), flowTestConfig())
 				defer closeFlowCores(left, right)
-				left.activate(activationInfo{Reason: activationReasonBytes})
+				left.enterBulk(activationInfo{Reason: activationReasonQueue})
 				a, b := net.Pipe()
 				connectTestLeg(t, left, right, 0, a, b)
 				a, b = net.Pipe()
@@ -177,8 +177,8 @@ func TestFlowBidirectionalStallAndMemoryPressure(t *testing.T) {
 		left, app := newCore(context.Background(), leftCfg)
 		right, peerApp := newCore(context.Background(), rightCfg)
 		defer closeFlowCores(left, right)
-		left.activate(activationInfo{Reason: activationReasonBytes})
-		right.activate(activationInfo{Reason: activationReasonBytes})
+		left.enterBulk(activationInfo{Reason: activationReasonQueue})
+		right.enterBulk(activationInfo{Reason: activationReasonQueue})
 		a, b := net.Pipe()
 		connectTestLeg(t, left, right, 0, a, b)
 		a, b = net.Pipe()
@@ -219,7 +219,7 @@ func TestFlowSlowReaderDoesNotBlockControlOrReverseData(t *testing.T) {
 		left, app := newCore(context.Background(), flowTestConfig())
 		right, peerApp := newCore(context.Background(), flowTestConfig())
 		defer closeFlowCores(left, right)
-		left.activate(activationInfo{Reason: activationReasonBytes})
+		left.enterBulk(activationInfo{Reason: activationReasonQueue})
 		a, b := net.Pipe()
 		connectTestLeg(t, left, right, 0, a, b)
 		a, b = net.Pipe()
@@ -303,7 +303,7 @@ func TestFlowIdleReleasesStorageWithoutRetractingWindow(t *testing.T) {
 
 func TestFlowMessageCodec(t *testing.T) {
 	for _, message := range []flowMessage{
-		{Next: 5, Limit: 64, Seq: 9, Paths: [2]stream.Receipt{{Generation: 1, Next: 1024, ReceivedAt: 12345}, {Generation: 2, Next: 4096, ReceivedAt: 78900}}, Flags: flowFlagPressure},
+		{Next: 5, Limit: 64, Seq: 9, Paths: [maxLegs]stream.Receipt{{Generation: 1, Next: 1024, ReceivedAt: 12345}, {Generation: 2, Next: 4096, ReceivedAt: 78900}}, Flags: flowFlagPressure},
 		{Next: 1 << 40, Limit: 1<<40 + 1<<29, Seq: 1, NACKs: []stream.Range{{Start: 1<<40 + 100, End: 1<<40 + 200}, {Start: 1<<40 + 1<<28, End: 1<<40 + 1<<28 + 65536}}},
 	} {
 		a, b := net.Pipe()
@@ -349,7 +349,7 @@ func TestFlowSharedBudgetPreservesEveryLeg0(t *testing.T) {
 			cfg.Memory = budget
 			left, app := newCore(context.Background(), cfg)
 			right, peer := newCore(context.Background(), cfg)
-			left.activate(activationInfo{Reason: activationReasonBytes})
+			left.enterBulk(activationInfo{Reason: activationReasonQueue})
 			cores = append(cores, left, right)
 			apps = append(apps, app)
 			peers = append(peers, peer)
@@ -438,7 +438,7 @@ func TestFlowMinimumBudgetStillTransmits(t *testing.T) {
 		cfg.Memory = newMemoryBudget(minimum, false)
 		right, peer := newCore(context.Background(), cfg)
 		defer closeFlowCores(left, right)
-		left.activate(activationInfo{Reason: activationReasonBytes})
+		left.enterBulk(activationInfo{Reason: activationReasonQueue})
 		a, b := net.Pipe()
 		connectTestLeg(t, left, right, 0, a, b)
 		payload := flowPayload(32 << 10)
@@ -456,4 +456,16 @@ func TestFlowMinimumBudgetStillTransmits(t *testing.T) {
 		}
 		assertFlowAlive(t, left, right)
 	})
+}
+
+// A configured stall floor below the default 200 ms takes effect.
+func TestPathRTOConfiguredFloorBelowDefault(t *testing.T) {
+	var path stream.Path
+	path.SRTT, path.RTTVar = 20*time.Millisecond, 5*time.Millisecond
+	if got := path.RTO(0); got != 200*time.Millisecond {
+		t.Fatalf("default floor: %v", got)
+	}
+	if got := path.RTO(100 * time.Millisecond); got != 100*time.Millisecond {
+		t.Fatalf("a 100 ms floor: %v", got)
+	}
 }

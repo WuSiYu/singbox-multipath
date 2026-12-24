@@ -288,7 +288,7 @@ func (b *memoryBudget) poolLocked() int64 { return b.limit - b.margin }
 
 func (b *memoryBudget) reserveLocked(set *activitySet) int64 {
 	pool := b.poolLocked()
-	if set.count(time.Now().UnixNano()) > 0 {
+	if set.count(monoNanos(time.Now())) > 0 {
 		return max(pool/8, (pool-b.other)/2)
 	}
 	return pool / 8
@@ -552,7 +552,7 @@ type receiveRoom struct {
 func (b *memoryBudget) receiveShare(key any, now time.Time, active bool, held int64, wanting, first bool) receiveRoom {
 	b.access.Lock()
 	defer b.access.Unlock()
-	return b.receiveRoomLocked(key, now.UnixNano(), active, held, wanting, first)
+	return b.receiveRoomLocked(key, monoNanos(now), active, held, wanting, first)
 }
 
 // grantReceive is receiveShare followed, in the same critical section, by
@@ -563,7 +563,7 @@ func (b *memoryBudget) receiveShare(key any, now time.Time, active bool, held in
 func (b *memoryBudget) grantReceive(key any, now time.Time, active bool, held int64, wanting, first bool, decide func(receiveRoom) int64) {
 	b.access.Lock()
 	defer b.access.Unlock()
-	nanos := now.UnixNano()
+	nanos := monoNanos(now)
 	room := b.receiveRoomLocked(key, nanos, active, held, wanting, first)
 	b.windows.hold(key, nanos, decide(room))
 }
@@ -646,7 +646,7 @@ func (b *memoryBudget) receiveShareLocked(nanos int64) int64 {
 func (b *memoryBudget) transmitShare(key any, now time.Time, held int64, wanting bool) int64 {
 	b.access.Lock()
 	defer b.access.Unlock()
-	nanos := now.UnixNano()
+	nanos := monoNanos(now)
 	if held > 0 || wanting {
 		b.senders.report(key, nanos, held, wanting)
 	}
@@ -685,7 +685,7 @@ func (b *memoryBudget) snapshot() memorySnapshot {
 }
 
 func (b *memoryBudget) snapshotLocked(now time.Time) memorySnapshot {
-	nanos := now.UnixNano()
+	nanos := monoNanos(now)
 	receivers := b.receivers.count(nanos)
 	return memorySnapshot{
 		LimitBytes:         b.limit,

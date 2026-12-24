@@ -215,7 +215,7 @@ func TestProtocolVersionFourteenHello(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(encoded[:4]) != "SMPA" || encoded[4] != 14 {
+	if string(encoded[:4]) != "SMPA" || encoded[4] != helloVersion {
 		t.Fatalf("unexpected multipath protocol header: %q version=%d", encoded[:4], encoded[4])
 	}
 }
@@ -336,12 +336,12 @@ func TestSenderStatusRoundTrip(t *testing.T) {
 		Sequence:                 42,
 		Flags:                    senderStatusFlagActive | senderStatusFlagLeg0Present | senderStatusFlagMemoryPressure,
 		LogicalTX:                1000,
-		LegTX:                    [2]uint64{400, 600},
-		LegTXFrames:              [2]uint64{4, 6},
-		LegBacklog:               [2]uint64{100, 200},
-		LegWriting:               [2]uint64{10, 20},
-		LegWriteBlockedNanos:     [2]uint64{30, 40},
-		LegPeakBacklog:           [2]uint64{300, 400},
+		LegTX:                    [maxLegs]uint64{400, 600},
+		LegTXFrames:              [maxLegs]uint64{4, 6},
+		LegBacklog:               [maxLegs]uint64{100, 200},
+		LegWriting:               [maxLegs]uint64{10, 20},
+		LegWriteBlockedNanos:     [maxLegs]uint64{30, 40},
+		LegPeakBacklog:           [maxLegs]uint64{300, 400},
 		SendBufferBytes:          500,
 		ReplayPeakBytes:          600,
 		FallbackBytes:            700,
@@ -354,7 +354,7 @@ func TestSenderStatusRoundTrip(t *testing.T) {
 		MemoryPeakUsed:           14,
 		MemoryPressureEvents:     15,
 		MemoryBackpressureEvents: 16,
-		LegFailures:              [2]uint64{17, 18},
+		LegFailures:              [maxLegs]uint64{17, 18},
 		LastFailureLeg:           1,
 		LastFailureStage:         senderStatusStageCode(legFailureReplay),
 	}

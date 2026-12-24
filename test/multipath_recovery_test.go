@@ -120,39 +120,15 @@ func (c *recoveryCountingChild) DialContext(ctx context.Context, network string,
 	return c.Outbound.DialContext(ctx, network, destination)
 }
 
-func TestMultipathRecoveryClientDisabledHasNoProbes(t *testing.T) {
-	var calls atomic.Int32
-	registry := include.OutboundRegistry()
-	outbound.Register[option.DirectOutboundOptions](registry, "recovery-count", func(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, opts option.DirectOutboundOptions) (adapter.Outbound, error) {
-		child, err := direct.NewOutbound(ctx, router, logger, tag, opts)
-		return &recoveryCountingChild{child, &calls}, err
-	})
-	ctx, cancel := context.WithCancel(box.Context(context.Background(), include.InboundRegistry(), registry, include.EndpointRegistry(), include.DNSTransportRegistry(), include.ServiceRegistry(), include.CertificateProviderRegistry()))
-	defer cancel()
+// The server listens on UDP for the relay: failover is always on.
+func TestMultipathRecoveryServerListensOnUDP(t *testing.T) {
 	opts := multipathTFOTestOptions(false, multipathTestLeg{tag: "leg0", kind: multipathTestLegDirect}, multipathTestLeg{tag: "leg1", kind: multipathTestLegDirect}, shadowaead.List[0], mkBase64(t, 16))
-	for j := range opts.Outbounds {
-		if opts.Outbounds[j].Tag == "leg0" || opts.Outbounds[j].Tag == "leg1" {
-			opts.Outbounds[j].Type = "recovery-count"
-		}
-	}
 	opts.Log = &option.LogOptions{Level: "error"}
-	instance, err := box.New(box.Options{Context: ctx, Options: opts})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer instance.Close()
-	if err = instance.Start(); err != nil {
-		t.Fatal(err)
-	}
-	// Recovery would send its first probes immediately and repeat every second.
-	time.Sleep(1200 * time.Millisecond)
-	if calls.Load() != 0 {
-		t.Fatalf("disabled recovery dialed children %d times", calls.Load())
-	}
+	startInstance(t, opts)
 	udp, err := net.ListenPacket("udp", fmt.Sprintf("127.0.0.1:%d", serverPort))
 	if err == nil {
 		udp.Close()
-		t.Fatal("server must listen on UDP regardless of the client recovery flag")
+		t.Fatal("server must listen on UDP")
 	}
 }
 
@@ -162,6 +138,11 @@ func recoveryTestInstance(t *testing.T, fast, secondaryUDP, startDown bool, useH
 }
 
 func recoveryTestInstanceWithDelay(t *testing.T, fast, secondaryUDP, startDown bool, failbackDelay time.Duration, useHY2 ...bool) (*box.Box, *atomic.Bool, string) {
+	t.Helper()
+	return recoveryTestInstanceWith(t, fast, secondaryUDP, startDown, failbackDelay, nil, useHY2...)
+}
+
+func recoveryTestInstanceWith(t *testing.T, fast, secondaryUDP, startDown bool, failbackDelay time.Duration, configure func(*option.MultipathOutboundOptions), useHY2 ...bool) (*box.Box, *atomic.Bool, string) {
 	t.Helper()
 	down := new(atomic.Bool)
 	down.Store(startDown)
@@ -206,21 +187,25 @@ func recoveryTestInstanceWithDelay(t *testing.T, fast, secondaryUDP, startDown b
 		}
 	}
 	out := opts.Outbounds[len(opts.Outbounds)-1].Options.(*option.MultipathOutboundOptions)
-	out.FailoverEnabled = true
 	out.FailoverTimeout = badoption.Duration(time.Second)
 	out.FailbackDelay = badoption.Duration(failbackDelay)
-	disabled := false
-	out.Upload.AggregationEnabled = &disabled
-	out.Download.AggregationEnabled = &disabled
-	if len(useHY2) > 1 && useHY2[1] {
-		enabled := true
-		out.Upload.AggregationEnabled, out.Download.AggregationEnabled = &enabled, &enabled
-		out.Upload.Leg0TrafficSaving, out.Download.Leg0TrafficSaving = true, true
-	}
-	if secondaryUDP {
-		out.UDPOutbound = "leg1"
+	switch {
+	case len(useHY2) > 1 && useHY2[1]:
+		// leg0 carries small flows only: small flows go on both legs,
+		// bulk ones on leg1.
+		out.Legs[0].Upload, out.Legs[0].Download = "small", "small"
+		out.SmallFlowMbps = common.Ptr(uint32(1))
+	case secondaryUDP:
+		// Bulk downloads and the server's UDP use leg1.
+		out.Legs[0].Download, out.Legs[1].Upload = "small", "small"
+	default:
+		// leg1 carries no flow while leg0 works: every flow is bulk.
+		out.Legs[1].Upload, out.Legs[1].Download = "small", "small"
 	}
 	out.StatusFile = filepath.Join(t.TempDir(), "recovery.json")
+	if configure != nil {
+		configure(out)
+	}
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
 	if err != nil {
 		cancel()
@@ -235,25 +220,32 @@ func recoveryTestInstanceWithDelay(t *testing.T, fast, secondaryUDP, startDown b
 	return instance, down, out.StatusFile
 }
 
-func recoveryWaitStatus(t *testing.T, file string, tcp, udp int) {
+// recoveryWaitStatus waits until the legs usable for TCP and for UDP are
+// mask; without leg0, new sessions and bulk UDP must use leg1.
+func recoveryWaitStatus(t *testing.T, file string, mask int) {
 	t.Helper()
 	deadline := time.Now().Add(8 * time.Second)
 	for {
 		var doc struct {
 			Node struct {
 				Recovery struct {
-					TCP  int `json:"tcp_path"`
-					UDP  int `json:"udp_path"`
-					Mask int `json:"usable_mask"`
+					TCPMask   int `json:"tcp_mask"`
+					UDPMask   int `json:"udp_mask"`
+					CreateLeg int `json:"create_leg"`
+					UDPUp     int `json:"udp_up"`
+					UDPDown   int `json:"udp_down"`
 				} `json:"recovery"`
 			} `json:"node"`
 		}
 		p, err := os.ReadFile(file)
-		if err == nil && json.Unmarshal(p, &doc) == nil && doc.Node.Recovery.TCP == tcp && doc.Node.Recovery.UDP == udp && doc.Node.Recovery.Mask&(1<<tcp) != 0 {
-			return
+		if err == nil && json.Unmarshal(p, &doc) == nil {
+			r := doc.Node.Recovery
+			if r.TCPMask == mask && r.UDPMask == mask && (mask&1 != 0 || r.CreateLeg == 1 && r.UDPUp == 1 && r.UDPDown == 1) {
+				return
+			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("recovery policy never became TCP=%d UDP=%d: %s", tcp, udp, p)
+			t.Fatalf("recovery policy never reached mask %b: %s", mask, p)
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -318,11 +310,7 @@ func testMultipathRecoveryBlackhole(t *testing.T, hy2 bool, saving ...bool) {
 					}
 				}()
 				instance, down, status := recoveryTestInstance(t, fast, secondaryUDP, false, hy2, len(saving) > 0 && saving[0])
-				udpNormal := 0
-				if secondaryUDP {
-					udpNormal = 1
-				}
-				recoveryWaitStatus(t, status, 0, udpNormal)
+				recoveryWaitStatus(t, status, 3)
 				d, _ := instance.Outbound().Outbound("mp-out")
 				c, err := d.DialContext(context.Background(), "tcp", M.SocksaddrFromNet(ln.Addr()))
 				if err != nil {
@@ -368,7 +356,7 @@ func testMultipathRecoveryBlackhole(t *testing.T, hy2 bool, saving ...bool) {
 				// Write while the transport still looks connected. It must resume via
 				// leg1 without application reconnect, then preserve TCP half-close.
 				exchange("during-blackhole")
-				recoveryWaitStatus(t, status, 1, 1)
+				recoveryWaitStatus(t, status, 2)
 				if other := udpExchange(); other != source {
 					t.Fatalf("UDP source changed %s -> %s", source, other)
 				}
@@ -387,7 +375,7 @@ func testMultipathRecoveryBlackhole(t *testing.T, hy2 bool, saving ...bool) {
 				}
 				fresh.Close()
 				down.Store(false)
-				recoveryWaitStatus(t, status, 0, udpNormal)
+				recoveryWaitStatus(t, status, 3)
 				exchange("after-return")
 				if other := udpExchange(); other != source {
 					t.Fatalf("UDP source changed on return %s -> %s", source, other)
@@ -413,15 +401,11 @@ func TestMultipathRecoveryFirstHealthyReturn(t *testing.T) {
 			for _, secondaryUDP := range []bool{false, true} {
 				t.Run(fmt.Sprintf("hy2=%t/tfo=%t/udp_leg1=%t", hy2, fast, secondaryUDP), func(t *testing.T) {
 					_, down, status := recoveryTestInstanceWithDelay(t, fast, secondaryUDP, true, 30*time.Second, hy2)
-					recoveryWaitStatus(t, status, 1, 1)
+					recoveryWaitStatus(t, status, 2)
 					down.Store(false)
-					udp := 0
-					if secondaryUDP {
-						udp = 1
-					}
 					// The helper allows 8s for actual probing/reconnect and status
 					// publication, well below the configured 30s recovery hold.
-					recoveryWaitStatus(t, status, 0, udp)
+					recoveryWaitStatus(t, status, 3)
 				})
 			}
 		}
@@ -430,7 +414,7 @@ func TestMultipathRecoveryFirstHealthyReturn(t *testing.T) {
 
 func TestMultipathRecoveryStartsOnLeg1(t *testing.T) {
 	instance, _, status := recoveryTestInstance(t, false, false, true)
-	recoveryWaitStatus(t, status, 1, 1)
+	recoveryWaitStatus(t, status, 2)
 	d, _ := instance.Outbound().Outbound("mp-out")
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -473,10 +457,13 @@ func testMultipathRecoveryTFOCombinations(t *testing.T, saving bool) {
 						t.Run(fmt.Sprintf("%s-%t/%s-%t/mp-%t", kind0, tfo0, kind1, tfo1, fast), func(t *testing.T) {
 							opts := multipathTFOTestOptions(fast, multipathTestLeg{tag: "leg0", kind: kind0, tfo: tfo0, proxyPort: otherPort}, multipathTestLeg{tag: "leg1", kind: kind1, tfo: tfo1, proxyPort: otherClientPort}, shadowaead.List[0], mkBase64(t, 16))
 							mp := opts.Outbounds[len(opts.Outbounds)-1].Options.(*option.MultipathOutboundOptions)
-							mp.FailoverEnabled = true
-							mp.Upload.Leg0TrafficSaving, mp.Download.Leg0TrafficSaving = saving, saving
+							if saving {
+								mp.Legs[0].Upload, mp.Legs[0].Download = "small", "small"
+								mp.SmallFlowMbps = common.Ptr(uint32(1))
+							}
+							mp.StatusFile = filepath.Join(t.TempDir(), "status.json")
 							startInstance(t, opts)
-							testTCP(t, clientPort, testPort)
+							multipathTestTCP(t, mp.StatusFile)
 						})
 					}
 				}
@@ -487,7 +474,7 @@ func testMultipathRecoveryTFOCombinations(t *testing.T, saving bool) {
 
 func TestMultipathRecoveryReceiveOnlyUDP(t *testing.T) {
 	instance, down, status := recoveryTestInstance(t, false, false, false)
-	recoveryWaitStatus(t, status, 0, 0)
+	recoveryWaitStatus(t, status, 3)
 	peer, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -508,11 +495,11 @@ func TestMultipathRecoveryReceiveOnlyUDP(t *testing.T) {
 	}
 	for _, failed := range []bool{true, false} {
 		down.Store(failed)
-		path := 0
+		path, mask := 0, 3
 		if failed {
-			path = 1
+			path, mask = 1, 2
 		}
-		recoveryWaitStatus(t, status, path, path)
+		recoveryWaitStatus(t, status, mask)
 		// No more application uplink packets. The shared control channel must
 		// move server-initiated datagrams, including a fragmented 8 KiB packet.
 		payload := bytes.Repeat([]byte{byte(17 + path)}, 8192)
@@ -529,7 +516,7 @@ func TestMultipathRecoveryNewSessionAtFailure(t *testing.T) {
 	for _, fast := range []bool{false, true} {
 		t.Run(fmt.Sprint(fast), func(t *testing.T) {
 			instance, down, status := recoveryTestInstance(t, fast, false, false)
-			recoveryWaitStatus(t, status, 0, 0)
+			recoveryWaitStatus(t, status, 3)
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
 			if err != nil {
 				t.Fatal(err)
@@ -561,5 +548,95 @@ func TestMultipathRecoveryNewSessionAtFailure(t *testing.T) {
 				t.Fatalf("first write fallback %q: %v", p, err)
 			}
 		})
+	}
+}
+
+// small_flow_datagrams: TCP data travel both ways as datagrams over the
+// recovery UDP channel, without and with small_flow_fec, and arrive
+// byte-exact.
+func TestMultipathSmallFlowDatagrams(t *testing.T) {
+	t.Run("pure", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, false) })
+	t.Run("fec", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, true) })
+}
+
+func testMultipathSmallFlowDatagrams(t *testing.T, fec bool) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, e := ln.Accept()
+			if e != nil {
+				return
+			}
+			go func() {
+				defer c.Close()
+				c.SetDeadline(time.Now().Add(20 * time.Second))
+				io.Copy(c, c)
+			}()
+		}
+	}()
+	instance, _, status := recoveryTestInstanceWith(t, false, false, false, 2*time.Second, func(out *option.MultipathOutboundOptions) {
+		out.SmallFlowDatagrams, out.SmallFlowFEC = true, fec
+		out.SmallFlowMbps = common.Ptr(uint32(24))
+	})
+	recoveryWaitStatus(t, status, 3)
+	d, _ := instance.Outbound().Outbound("mp-out")
+	c, err := d.DialContext(context.Background(), "tcp", M.SocksaddrFromNet(ln.Addr()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	for i, size := range []int{300, 1000, 4096, 16384, 40000, 1000} {
+		c.SetDeadline(time.Now().Add(8 * time.Second))
+		p := bytes.Repeat([]byte{byte('a' + i)}, size)
+		if _, e := c.Write(p); e != nil {
+			t.Fatal(e)
+		}
+		got := make([]byte, size)
+		if _, e := io.ReadFull(c, got); e != nil || !bytes.Equal(p, got) {
+			t.Fatalf("exchange %d (%d bytes): %v", i, size, e)
+		}
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		var doc struct {
+			Node struct {
+				Logical struct {
+					Datagrams *struct {
+						TXBytes       uint64 `json:"tx_bytes"`
+						RXBytes       uint64 `json:"rx_bytes"`
+						ParityBytes   uint64 `json:"parity_bytes"`
+						ParityRXBytes uint64 `json:"parity_rx_bytes"`
+					} `json:"datagrams"`
+				} `json:"logical"`
+				Legs []struct {
+					Cumulative struct {
+						TXBytes uint64 `json:"tx_bytes"`
+						RXBytes uint64 `json:"rx_bytes"`
+					} `json:"cumulative"`
+				} `json:"legs"`
+			} `json:"node"`
+		}
+		p, err := os.ReadFile(status)
+		if err == nil && json.Unmarshal(p, &doc) == nil {
+			// Without loss FEC sends a batch's worth of parity on the
+			// second leg. The legs' data count the datagrams and their
+			// parity, as the copies they stand in for would be.
+			var tx, rx uint64
+			for _, leg := range doc.Node.Legs {
+				tx, rx = tx+leg.Cumulative.TXBytes, rx+leg.Cumulative.RXBytes
+			}
+			if dg := doc.Node.Logical.Datagrams; dg != nil && dg.TXBytes > 0 && dg.RXBytes > 0 && (dg.ParityBytes > 0) == fec &&
+				tx >= dg.TXBytes+dg.ParityBytes && rx >= dg.RXBytes+dg.ParityRXBytes {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no datagrams both ways, parity without FEC, or legs' data without them: %s", p)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

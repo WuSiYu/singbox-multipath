@@ -22,7 +22,112 @@ const (
 	recoveryUDPPong   = 2
 	recoveryUDPData   = 3
 	recoveryUDPClose  = 4
+	// Kinds 5 and 6 were the datagram copies of v16b-dev.3, no longer
+	// sent since dev.4 and no longer accepted.
+	// small_flow_datagrams. Their payload starts with the session's
+	// packet number on the leg (zero for an ack), which the receiving
+	// session acknowledges (datagram_ack.go). A segment is TCP session data (seq its
+	// connection sequence number; offset and total its FEC batch's index
+	// and length, or zero); an ack is a feedback frame with SACKs and leg
+	// reports; a parity shard belongs to the FEC batch of length total
+	// starting at seq, offset is its index.
+	recoveryUDPSegment = 8
+	recoveryUDPAck     = 9
+	recoveryUDPParity  = 10
+	datagramCounter    = 4
+	// maxFeedbackDatagram is a feedback frame with its SACKs, per-leg
+	// acknowledgements and leg reports.
+	maxFeedbackDatagram = maxFlowSize + 1 + maxFlowSACKs*flowNACKSize + 1 + maxLegs*ackBlockSize + 1 + maxLegs*legReportSize
 )
+
+// countedKind reports a session datagram kind that carries the leg counter.
+func countedKind(kind byte) bool { return kind >= recoveryUDPSegment && kind <= recoveryUDPParity }
+
+// duplicateBudget classifies a UDP association, per direction, as small or
+// bulk, like a TCP flow: a token bucket refilled at the small flow rate with
+// a burst of udpSmallBurst. A small association's datagrams go on every leg
+// carrying small flows; once it sends faster it is bulk and goes on one leg,
+// for good or, with fallback, until it slowed down again: games and voice
+// stay small, a QUIC download does not.
+type duplicateBudget struct {
+	access   sync.Mutex
+	rate     float64 // bytes/s
+	fallback bool
+	at       time.Time
+	tokens   float64
+	bulk     atomic.Bool
+	lowSince time.Time
+	lowBytes int
+}
+
+const udpSmallBurst = 64 << 10
+
+func newDuplicateBudget(rate uint64, fallback bool) *duplicateBudget {
+	if rate == 0 {
+		return nil
+	}
+	return &duplicateBudget{rate: float64(rate), fallback: fallback}
+}
+
+// allow reports whether a datagram of n bytes is duplicated: the
+// association is still small.
+func (b *duplicateBudget) allow(n int) bool {
+	if b == nil {
+		return false
+	}
+	b.access.Lock()
+	defer b.access.Unlock()
+	now := time.Now()
+	if b.at.IsZero() {
+		b.at, b.tokens = now, udpSmallBurst
+	}
+	b.tokens = min(udpSmallBurst, b.tokens+b.rate*now.Sub(b.at).Seconds())
+	b.at = now
+	if b.bulk.Load() {
+		if !b.fallback {
+			return false
+		}
+		if b.lowSince.IsZero() {
+			b.lowSince, b.lowBytes = now, 0
+		}
+		b.lowBytes += n
+		if elapsed := now.Sub(b.lowSince); elapsed >= fallbackWindow {
+			if float64(b.lowBytes)/elapsed.Seconds()*2 < b.rate {
+				b.bulk.Store(false)
+				b.tokens = udpSmallBurst
+			}
+			b.lowSince, b.lowBytes = now, 0
+		}
+		if b.bulk.Load() {
+			return false
+		}
+	}
+	b.tokens -= float64(n)
+	if b.tokens < 0 {
+		b.bulk.Store(true)
+		b.lowSince = time.Time{}
+		return false
+	}
+	return true
+}
+
+// isBulk reports an association classified bulk; nil budgets (no small
+// flow rate) make every association bulk.
+func (b *duplicateBudget) isBulk() bool {
+	return b == nil || b.bulk.Load()
+}
+
+// duplicateLegs are the legs a small association's datagram sent on path is
+// duplicated on: every other usable leg carrying small flows.
+func duplicateLegs(path, usable, active byte) []byte {
+	var out []byte
+	for id := byte(0); id < maxLegs; id++ {
+		if id != path && usable&active&(1<<id) != 0 {
+			out = append(out, id)
+		}
+	}
+	return out
+}
 
 // recoveryAssemblySlots bounds incomplete datagrams per association.
 const recoveryAssemblySlots = 4
@@ -33,11 +138,11 @@ const recoveryAssemblySlots = 4
 type recoveryDatagram struct {
 	kind, leg      byte
 	group, session [16]byte
-	epoch          uint64
-	mask, path     byte
+	state          recoveryState
 	seq            uint64
 	offset, total  uint16
 	address        M.Socksaddr
+	counter        uint32 // countedKind only: the sender's datagram counter on the leg
 	data           []byte
 }
 
@@ -46,34 +151,53 @@ func (d recoveryDatagram) encode() ([]byte, error) {
 	if d.kind == recoveryUDPData {
 		address = d.address.String()
 	}
-	if len(address) > 256 || len(d.data) > recoveryFragment {
+	feedback := d.kind == recoveryUDPAck
+	limit := recoveryFragment
+	if feedback {
+		limit = maxFeedbackDatagram
+	} else if countedKind(d.kind) {
+		limit = datagramPayload
+	}
+	if len(address) > 256 || len(d.data) > limit {
 		return nil, errors.New("invalid recovery datagram length")
 	}
-	p := make([]byte, recoveryUDPHeader+len(address)+len(d.data))
-	copy(p, "SMU6")
+	counter := 0
+	if countedKind(d.kind) {
+		counter = datagramCounter
+	}
+	p := make([]byte, recoveryUDPHeader+len(address)+counter+len(d.data))
+	copy(p, "SMU7")
 	p[4], p[5] = d.kind, d.leg
 	copy(p[6:22], d.group[:])
 	copy(p[22:38], d.session[:])
-	binary.BigEndian.PutUint64(p[38:46], d.epoch)
-	p[46], p[47] = d.mask, d.path
+	binary.BigEndian.PutUint64(p[38:46], d.state.epoch)
+	p[46], p[47], p[62], p[63] = d.state.mask, d.state.udp, d.state.udpMask, d.state.udpDown
 	binary.BigEndian.PutUint64(p[48:56], d.seq)
 	binary.BigEndian.PutUint16(p[56:58], d.offset)
 	binary.BigEndian.PutUint16(p[58:60], d.total)
 	binary.BigEndian.PutUint16(p[60:62], uint16(len(address)))
 	copy(p[64:], address)
-	copy(p[64+len(address):], d.data)
+	if !d.state.valid() {
+		return nil, errors.New("invalid recovery state")
+	}
+	if counter > 0 {
+		binary.BigEndian.PutUint32(p[64:68], d.counter)
+	}
+	copy(p[64+len(address)+counter:], d.data)
 	return p, nil
 }
 
 func decodeRecoveryDatagram(p []byte) (d recoveryDatagram, err error) {
-	if len(p) < recoveryUDPHeader || string(p[:4]) != "SMU6" || p[5] > 1 || p[46] > 3 || p[47] > 1 || p[62] != 0 || p[63] != 0 {
+	if len(p) < recoveryUDPHeader || string(p[:4]) != "SMU7" || p[5] >= maxLegs {
 		return d, errors.New("invalid recovery datagram")
 	}
 	d.kind, d.leg = p[4], p[5]
 	copy(d.group[:], p[6:22])
 	copy(d.session[:], p[22:38])
-	d.epoch = binary.BigEndian.Uint64(p[38:46])
-	d.mask, d.path = p[46], p[47]
+	d.state = recoveryState{epoch: binary.BigEndian.Uint64(p[38:46]), mask: p[46], udp: p[47], udpMask: p[62], udpDown: p[63]}
+	if !d.state.valid() {
+		return d, errors.New("invalid recovery datagram")
+	}
 	d.seq = binary.BigEndian.Uint64(p[48:56])
 	d.offset = binary.BigEndian.Uint16(p[56:58])
 	d.total = binary.BigEndian.Uint16(p[58:60])
@@ -82,6 +206,34 @@ func decodeRecoveryDatagram(p []byte) (d recoveryDatagram, err error) {
 		return d, errors.New("invalid recovery address")
 	}
 	d.data = p[64+n:]
+	if countedKind(d.kind) {
+		if n != 0 || len(d.data) <= datagramCounter {
+			return d, errors.New("invalid recovery session datagram")
+		}
+		d.counter = binary.BigEndian.Uint32(d.data)
+		d.data = d.data[datagramCounter:]
+		total, index := int(d.total), int(d.offset)
+		switch d.kind {
+		case recoveryUDPSegment:
+			if len(d.data) > datagramPayload || total == 0 && index != 0 || total > fecMaxBatch {
+				return d, errors.New("invalid recovery session datagram")
+			}
+			if total > 0 {
+				if size, k := batchGeometry(total); index >= k || len(d.data) != min(size, total-index*size) {
+					return d, errors.New("invalid recovery batch piece")
+				}
+			}
+		case recoveryUDPAck:
+			if len(d.data) > maxFeedbackDatagram || total != 0 || index != 0 {
+				return d, errors.New("invalid recovery session datagram")
+			}
+		case recoveryUDPParity:
+			if size, _ := batchGeometry(max(total, 1)); total == 0 || total > fecMaxBatch || index >= fecMaxShards || len(d.data) != size {
+				return d, errors.New("invalid recovery parity shard")
+			}
+		}
+		return d, nil
+	}
 	if d.kind != recoveryUDPData {
 		if d.kind < recoveryUDPPing || d.kind > recoveryUDPClose || n != 0 || len(d.data) != 0 || d.offset != 0 || d.total != 0 {
 			return d, errors.New("invalid recovery control")
@@ -101,7 +253,7 @@ type recoveryAssembly struct {
 	seen      [73]bool
 	remaining int
 	at        time.Time
-	legBytes  [2]int
+	legBytes  [maxLegs]int
 }
 
 type recoveryPacketConn struct {
@@ -118,16 +270,27 @@ type recoveryPacketConn struct {
 	send                        func(recoveryDatagram) error
 	onClose                     func()
 	onReceive                   func(byte, int)
+	onCopy                      func(leg byte, first bool) // every arriving fragment copy; first: it completed its datagram
+	duplicate                   *duplicateBudget           // small or bulk, this side's direction
 	sequence                    atomic.Uint64
 	lastActivity                atomic.Int64
 }
+
+// recoveryRestartGap is a sequence distance no association covers by
+// itself (one datagram per number); see deliver.
+const recoveryRestartGap = 1 << 32
 
 func newRecoveryPacketConn(id [16]byte, memory *memoryBudget, send func(recoveryDatagram) error, closeFunc func()) (*recoveryPacketConn, error) {
 	if !memory.reservePage(4096, true) {
 		return nil, errMemoryLimit
 	}
 	c := &recoveryPacketConn{id: id, memory: memory, parts: make(map[uint64]*recoveryAssembly), queue: make(chan *recoveryAssembly, 32), done: make(chan struct{}), readDeadline: pipe.MakeDeadline(), writeDeadline: pipe.MakeDeadline(), send: send, onClose: closeFunc}
-	c.lastActivity.Store(time.Now().UnixNano())
+	// Sequences start from the wall clock, not 1: an association the
+	// server recreates (after its restart, an idle expiry or a lost close)
+	// keeps numbering above the old one, which the receiver's duplicate
+	// window would otherwise discard until the counts met.
+	c.sequence.Store(uint64(time.Now().UnixNano()))
+	c.lastActivity.Store(monoNanos(time.Now()))
 	return c, nil
 }
 
@@ -141,6 +304,14 @@ func (c *recoveryPacketConn) deliver(d recoveryDatagram, now time.Time) {
 	}
 	// recent remembers one sequence per slot, so only the last 128 numbers
 	// can be told apart; highest-128 already shares highest's slot.
+	if c.onCopy != nil && d.leg < maxLegs {
+		c.onCopy(d.leg, false)
+	}
+	// Far below the window, it comes from an association the server
+	// recreated after its clock went back: the numbering starts over.
+	if d.seq < c.highest && c.highest-d.seq > recoveryRestartGap {
+		c.highest, c.recent = 0, [128]uint64{}
+	}
 	if d.seq == 0 || c.recent[d.seq%128] == d.seq || (c.highest >= 128 && d.seq <= c.highest-128) {
 		return
 	}
@@ -175,9 +346,12 @@ func (c *recoveryPacketConn) deliver(d recoveryDatagram, now time.Time) {
 		return
 	}
 	delete(c.parts, d.seq)
+	if c.onCopy != nil && d.leg < maxLegs {
+		c.onCopy(d.leg, true)
+	}
 	c.highest = max(c.highest, d.seq)
 	c.recent[d.seq%128] = d.seq
-	c.lastActivity.Store(now.UnixNano())
+	c.lastActivity.Store(monoNanos(now))
 	select {
 	case c.queue <- p:
 		if c.onReceive != nil {
@@ -274,7 +448,7 @@ func (c *recoveryPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 			break
 		}
 	}
-	c.lastActivity.Store(time.Now().UnixNano())
+	c.lastActivity.Store(monoNanos(time.Now()))
 	return len(p), nil
 }
 func (c *recoveryPacketConn) WritePacket(b *buf.Buffer, addr M.Socksaddr) error {

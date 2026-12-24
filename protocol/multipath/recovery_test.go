@@ -33,59 +33,129 @@ func TestRecoveryDurations(t *testing.T) {
 
 func TestRecoveryHealthAndHold(t *testing.T) {
 	now := time.Now()
-	var health [2]recoveryHealth
+	delay := 30 * time.Second
+	var health [maxLegs]recoveryHealth
 	for id := range health {
-		health[id] = recoveryHealth{lastTCP: now, lastUDP: now}
-		health[id].refresh(now, 5*time.Second, 30*time.Second)
+		health[id] = recoveryHealth{last: now}
+		health[id].refresh(now, 5*time.Second, delay)
 	}
-	if got := recoveryChoice(0, 0, health, now, 30*time.Second); got != 0 {
-		t.Fatal(got)
+	if got := healthMask(&health, 3, now, delay, 0); got != 7 {
+		t.Fatalf("mask %03b", got)
 	}
-	health[0].refresh(now.Add(5*time.Second), 5*time.Second, 30*time.Second)
-	health[1].lastTCP = now.Add(5 * time.Second)
-	health[1].lastUDP = health[1].lastTCP
-	health[1].refresh(health[1].lastTCP, 5*time.Second, 30*time.Second)
-	if got := recoveryChoice(0, 0, health, now.Add(5*time.Second), 30*time.Second); got != 1 {
-		t.Fatal(got)
+	later := now.Add(5 * time.Second)
+	health[0].refresh(later, 5*time.Second, delay)
+	health[1].last = later
+	health[1].refresh(later, 5*time.Second, delay)
+	if got := healthMask(&health, 2, later, delay, 3); got != 2 {
+		t.Fatalf("mask %03b", got)
 	}
 	recovered := now.Add(6 * time.Second)
-	health[0].lastTCP = recovered
-	health[0].lastUDP = recovered
-	health[0].refresh(recovered, 5*time.Second, 30*time.Second)
+	health[0].last = recovered
+	health[0].refresh(recovered, 5*time.Second, delay)
 	// An isolated failure holds the return for three seconds, not the full
 	// failback_delay, so a short blip does not cost half a minute.
-	if got := recoveryChoice(1, 0, health, recovered.Add(2*time.Second), 30*time.Second); got != 1 {
+	if got := healthMask(&health, 2, recovered.Add(2*time.Second), delay, 2); got != 2 {
 		t.Fatal("early failback", got)
 	}
-	if got := recoveryChoice(1, 0, health, recovered.Add(3*time.Second), 30*time.Second); got != 0 {
+	if got := healthMask(&health, 2, recovered.Add(3*time.Second), delay, 2); got != 3 {
 		t.Fatal("missing failback", got)
 	}
 	// One missed probe does not restart the hold period.
-	health[0].refresh(recovered.Add(3*time.Second), 5*time.Second, 30*time.Second)
+	health[0].refresh(recovered.Add(3*time.Second), 5*time.Second, delay)
 	if health[0].since != recovered {
 		t.Fatal("hold restarted after a missed probe")
 	}
 	health[1].healthy = false
-	if got := recoveryChoice(1, 0, health, recovered.Add(3*time.Second), 30*time.Second); got != 0 {
-		t.Fatal("held back the only available path")
+	if got := healthMask(&health, 2, recovered.Add(time.Second), delay, 3); got != 1 {
+		t.Fatal("held back the only available path", got)
 	}
-	// UDP can prefer leg1 independently of TCP's leg0 preference.
-	health[1].healthy = true
-	if got := recoveryChoice(1, 1, health, recovered, 30*time.Second); got != 1 {
-		t.Fatal("UDP preference changed")
+}
+
+// Both legs fail together and come back half a second apart: each is
+// allowed as it comes back, as the only healthy ones, and the later one is
+// not taken out again when the earlier one's hold ends first. A leg that
+// fails again is.
+func TestRecoveryHoldKeepsAllowedLeg(t *testing.T) {
+	now := time.Now()
+	delay := 30 * time.Second
+	timeout := 5 * time.Second
+	var health [maxLegs]recoveryHealth
+	for id := range 2 {
+		health[id] = recoveryHealth{last: now}
+		health[id].refresh(now, timeout, delay)
+	}
+	down := now.Add(6 * time.Second)
+	for id := range 2 {
+		health[id].refresh(down, timeout, delay)
+	}
+	mask := healthMask(&health, 2, down, delay, 3)
+	if mask != 0 {
+		t.Fatalf("both down: mask %02b", mask)
+	}
+	back := [2]time.Time{down.Add(time.Second), down.Add(1500 * time.Millisecond)}
+	for id, at := range back {
+		health[id].last = at
+		health[id].refresh(at, timeout, delay)
+		mask = healthMask(&health, 2, at, delay, mask)
+	}
+	if mask != 3 {
+		t.Fatalf("both back: mask %02b", mask)
+	}
+	// leg0's hold ends before leg1's.
+	for _, at := range []time.Time{back[0].Add(3 * time.Second), back[1].Add(3 * time.Second)} {
+		health[0].last, health[1].last = at, at
+		mask = healthMask(&health, 2, at, delay, mask)
+		if mask != 3 {
+			t.Fatalf("%v after leg0 came back: mask %02b", at.Sub(back[0]), mask)
+		}
+	}
+	health[1].healthy = false
+	if mask = healthMask(&health, 2, back[1].Add(4*time.Second), delay, mask); mask != 1 {
+		t.Fatalf("leg1 failed again: mask %02b", mask)
+	}
+}
+
+func TestRecoveryUDPChoice(t *testing.T) {
+	modes := []legMode{legModeAll, legModeAll, legModeBackup}
+	mode := func(id byte) legMode { return modes[id] }
+	now := time.Now()
+	var u udpChoice
+	rtt := [maxLegs]time.Duration{50 * time.Millisecond, 40 * time.Millisecond, 10 * time.Millisecond}
+	if got := u.update(7, mode, rtt, now); got != 1 {
+		t.Fatalf("the fastest leg carrying all flows, not the backup: %d", got)
+	}
+	rtt[0] = 20 * time.Millisecond
+	if got := u.update(7, mode, rtt, now); got != 1 {
+		t.Fatal("switched without hold")
+	}
+	if got := u.update(7, mode, rtt, now.Add(udpSwitchAfter)); got != 0 {
+		t.Fatal("a fifth faster leg must win after the hold")
+	}
+	rtt[1] = 18 * time.Millisecond // not a fifth faster
+	if got := u.update(7, mode, rtt, now.Add(2*udpSwitchAfter)); got != 0 {
+		t.Fatal("switched for a small gain")
+	}
+	if got := u.update(6, mode, rtt, now.Add(2*udpSwitchAfter)); got != 1 {
+		t.Fatal("an unusable leg must be left at once")
+	}
+	if got := u.update(4, mode, rtt, now.Add(2*udpSwitchAfter)); got != 2 {
+		t.Fatal("the backup takes over when nothing else is left")
+	}
+	if got := u.update(5, mode, rtt, now.Add(2*udpSwitchAfter)); got != 0 {
+		t.Fatal("a leg carrying all flows replaces the backup at once")
 	}
 }
 
 func TestRecoveryFailbackHoldBacksOff(t *testing.T) {
 	now := time.Now()
-	h := recoveryHealth{lastTCP: now, lastUDP: now}
+	h := recoveryHealth{last: now}
 	h.refresh(now, 5*time.Second, 30*time.Second)
 	var holds []time.Duration
 	for flap := 0; flap < 5; flap++ {
 		down := now.Add(time.Duration(flap*10+6) * time.Second)
 		h.refresh(down, 5*time.Second, 30*time.Second)
 		up := down.Add(time.Second)
-		h.lastTCP, h.lastUDP = up, up
+		h.last = up
 		h.refresh(up, 5*time.Second, 30*time.Second)
 		holds = append(holds, h.hold(30*time.Second))
 	}
@@ -143,9 +213,11 @@ func TestRecoveryUDPFragments(t *testing.T) {
 func TestRecoveryPrimaryLossAndRejoin(t *testing.T) {
 	for _, aggregate := range []bool{false, true} {
 		cfg := testCoreConfig()
-		cfg.AggregationEnabled = aggregate
+		if !aggregate {
+			cfg.FullMask = 1 // leg1 is a backup
+		}
 		policy := &recoveryPolicy{}
-		policy.update(1, 3, 0)
+		policy.update(recoveryState{epoch: 1, mask: 3})
 		cfg.Recovery = policy
 		cfg.Memory = newMemoryBudget(32<<20, false)
 		a, appA := newCore(context.Background(), cfg)
@@ -159,8 +231,8 @@ func TestRecoveryPrimaryLossAndRejoin(t *testing.T) {
 			connectTestLeg(t, a, b, id, left, right)
 		}
 		if aggregate {
-			a.activate(activationInfo{Reason: activationReasonBytes})
-			b.activate(activationInfo{Reason: activationReasonBytes})
+			a.enterBulk(activationInfo{Reason: activationReasonQueue})
+			b.enterBulk(activationInfo{Reason: activationReasonQueue})
 		}
 		payload := bytes.Repeat([]byte("bidirectional-recovery-data-"), 128*1024)
 		appA.SetDeadline(time.Now().Add(10 * time.Second))
@@ -255,5 +327,150 @@ func TestAllowedIPsAcceptSingleAddresses(t *testing.T) {
 		if prefixes[index] != want[index] {
 			t.Fatalf("parsed %v, want %v", prefixes, want)
 		}
+	}
+}
+
+type blockingConn struct {
+	net.Conn
+	release chan struct{}
+}
+
+func (c blockingConn) Write(p []byte) (int, error)      { <-c.release; return len(p), nil }
+func (c blockingConn) SetWriteDeadline(time.Time) error { return nil }
+
+type recordingConn struct {
+	net.Conn
+	writes chan []byte
+}
+
+func (c recordingConn) Write(p []byte) (int, error) {
+	c.writes <- append([]byte(nil), p...)
+	return len(p), nil
+}
+func (c recordingConn) SetWriteDeadline(time.Time) error { return nil }
+
+// A small association's copy on one leg goes out while another leg's child
+// transport blocks; that leg's queue drops what does not fit. A bulk
+// association still writes through to its leg.
+func TestRecoverySmallAssociationCopiesDoNotWait(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &recoveryClient{o: &Outbound{}, ctx: ctx, cancel: cancel, timeout: time.Second}
+	r.policy.update(recoveryState{epoch: 1, mask: 3, udpMask: 3, udp: 0, udpDown: 0})
+	release := make(chan struct{})
+	defer close(release)
+	writes := make(chan []byte, 2*outQueue)
+	r.udp[0] = blockingConn{release: release}
+	r.udp[1] = recordingConn{writes: writes}
+	for id := byte(0); id < 2; id++ {
+		r.out[id] = make(chan recoveryOut, outQueue)
+		go r.runOut(id)
+	}
+	small := newDuplicateBudget(1<<20, false)
+	d := recoveryDatagram{kind: recoveryUDPData, session: [16]byte{1}, seq: 1, total: 4, address: M.ParseSocksaddr("192.0.2.1:7"), data: []byte("ping")}
+	if err := r.sendAssociation(d, small, 3); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case p := <-writes:
+		if got, err := decodeRecoveryDatagram(p); err != nil || got.leg != 1 || string(got.data) != "ping" {
+			t.Fatalf("copy on leg1: %+v %v", got, err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("the copy on leg1 waited for the blocked leg0")
+	}
+	for seq := uint64(2); seq < outQueue+10; seq++ {
+		d.seq = seq
+		_ = r.sendAssociation(d, small, 3)
+	}
+	// leg0 holds one datagram in its blocked write and outQueue queued; the
+	// rest is dropped. leg1 drains its queue meanwhile.
+	if drops := r.outDrops[0].Load(); drops < 8 {
+		t.Fatalf("the blocked leg dropped %d datagrams", drops)
+	}
+	// Bulk (no small budget): one leg, written through.
+	// Bulk (no small budget): one leg, written through before returning;
+	// leg1's queue may still be flushing earlier copies meanwhile.
+	r.policy.update(recoveryState{epoch: 2, mask: 3, udpMask: 3, udp: 1, udpDown: 1})
+	d.seq = 1000
+	if err := r.sendAssociation(d, nil, 3); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case p := <-writes:
+			if got, _ := decodeRecoveryDatagram(p); got.seq == 1000 {
+				return
+			}
+		default:
+			t.Fatal("a bulk datagram was not written through")
+		}
+	}
+}
+
+// Challenges and closes go ahead of a leg's full copy queue: a small
+// association that outruns the leg must not starve its health check.
+func TestRecoveryChallengesBypassFullQueue(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	r := &recoveryClient{o: &Outbound{}, ctx: ctx, cancel: cancel, timeout: time.Second}
+	writes := make(chan []byte, outQueue+4)
+	r.udp[0] = recordingConn{writes: writes}
+	r.out[0] = make(chan recoveryOut, outQueue)
+	r.outLow[0] = make(chan recoveryOut, outLowQueue)
+	r.ctl[0] = make(chan recoveryOut, ctlQueue)
+	data := recoveryDatagram{kind: recoveryUDPData, session: [16]byte{1}, total: 4, address: M.ParseSocksaddr("192.0.2.1:7"), data: []byte("data")}
+	for seq := uint64(1); r.queueOn(0, recoveryDatagram{kind: data.kind, session: data.session, seq: seq, total: data.total, address: data.address, data: data.data}, true); seq++ {
+	}
+	if !r.queueControl(0, recoveryDatagram{kind: recoveryUDPPing, seq: 99}) {
+		t.Fatal("challenge dropped behind a full copy queue")
+	}
+	go r.runOut(0)
+	first, err := decodeRecoveryDatagram(<-writes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.kind != recoveryUDPPing || first.seq != 99 {
+		t.Fatalf("first datagram kind %d seq %d, want the challenge", first.kind, first.seq)
+	}
+}
+
+// A recreated association numbers from the wall clock: after the clock went
+// back its replies are far below the receiver's window and start it over,
+// while an old datagram just below the window is still a duplicate.
+func TestRecoveryUDPSequenceRestart(t *testing.T) {
+	budget := newMemoryBudget(8<<20, false)
+	var sent []recoveryDatagram
+	c, err := newRecoveryPacketConn([16]byte{1}, budget, func(d recoveryDatagram) error {
+		sent = append(sent, d)
+		return nil
+	}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.WriteTo([]byte("x"), M.ParseSocksaddr("127.0.0.1:53")); err != nil || len(sent) != 1 {
+		t.Fatal(err)
+	}
+	read := func(seq uint64) bool {
+		d := sent[0]
+		d.seq = seq
+		c.deliver(d, time.Now())
+		_ = c.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+		_, _, err := c.ReadFrom(make([]byte, 16))
+		return err == nil
+	}
+	const high = 1 << 60
+	if !read(high) {
+		t.Fatal("first datagram not delivered")
+	}
+	if read(high - 200) {
+		t.Fatal("a datagram below the window was delivered")
+	}
+	if !read(high - 1<<40) {
+		t.Fatal("a recreated association's datagram was discarded")
+	}
+	if !read(high - 1<<40 + 1) {
+		t.Fatal("the window did not start over")
 	}
 }

@@ -17,41 +17,53 @@ import (
 )
 
 const (
-	statusSchemaVersion = 5
+	statusSchemaVersion = 6
 	statusTopFlowCount  = 10
-
-	leg1PhaseWaiting int32 = iota
-	leg1PhaseConnecting
-	leg1PhaseReady
-	leg1PhaseRetrying
 )
 
 type coreTrafficCounters struct {
 	logicalTX uint64
 	logicalRX uint64
-	legJoins  [2]uint64
-	legTX     [2]uint64
-	legRX     [2]uint64
-	legTXF    [2]uint64
-	legRXF    [2]uint64
-	legFBTX   [2]uint64 // WINDOW frames
-	legFBRX   [2]uint64
+	legJoins  [maxLegs]uint64
+	legTX     [maxLegs]uint64
+	legRX     [maxLegs]uint64
+	legTXF    [maxLegs]uint64
+	legRXF    [maxLegs]uint64
+	legFBTX   [maxLegs]uint64 // WINDOW frames
+	legFBRX   [maxLegs]uint64
+	legCopyTX [maxLegs]uint64 // redundant copies of small flows
+	// small_flow_datagrams: copies sent (all legs), copies received, and
+	// received bytes no other copy had delivered yet; also per leg.
+	datagramTX, datagramRX, datagramUsed uint64
+	legDatagramRX, legDatagramUsed       [maxLegs]uint64
+	// Data sent as datagrams only (once, not per leg), pieces resent as
+	// datagrams and their bytes, and bytes whose repair took a stream.
+	datagramData, datagramRepairs, datagramRepairBytes, datagramStream uint64
+	// Parity sent and received, bytes recovered from it; pieces that
+	// needed a repair, their total and longest wait from first
+	// transmission (ns), and repairs that were not needed.
+	datagramParity, datagramParityRX, datagramDecoded      uint64
+	datagramRepaired, datagramRepairWait, datagramSpurious uint64
+	datagramRepairMax                                      int64
 }
 
 type senderTotals struct {
 	logicalTX          uint64
-	legTX              [2]uint64
-	legTXF             [2]uint64
+	legTX              [maxLegs]uint64
+	legTXF             [maxLegs]uint64
+	legCopyTX          [maxLegs]uint64
 	fallbackBytes      uint64
 	fallbackFrames     uint64
 	fallbackEvents     uint64
 	replayTimeouts     uint64
 	backpressureEvents uint64
 	backpressureNanos  uint64
-	legFailures        [2]uint64
+	legFailures        [maxLegs]uint64
 	opportunistic      uint64
 	tailEvents         uint64
 	tailBytes          uint64
+	bulkEntries        uint64
+	bulkExits          uint64
 }
 
 func (t *senderTotals) add(other senderTotals) {
@@ -65,9 +77,12 @@ func (t *senderTotals) add(other senderTotals) {
 	t.opportunistic += other.opportunistic
 	t.tailEvents += other.tailEvents
 	t.tailBytes += other.tailBytes
+	t.bulkEntries += other.bulkEntries
+	t.bulkExits += other.bulkExits
 	for index := range t.legTX {
 		t.legTX[index] += other.legTX[index]
 		t.legTXF[index] += other.legTXF[index]
+		t.legCopyTX[index] += other.legCopyTX[index]
 		t.legFailures[index] += other.legFailures[index]
 	}
 }
@@ -77,6 +92,7 @@ func (s coreStatusSnapshot) localSenderTotals() senderTotals {
 		logicalTX:          s.counters.logicalTX,
 		legTX:              s.counters.legTX,
 		legTXF:             s.counters.legTXF,
+		legCopyTX:          s.counters.legCopyTX,
 		fallbackBytes:      s.fallbackBytes,
 		fallbackFrames:     s.fallbackFrames,
 		fallbackEvents:     s.fallbackEvents,
@@ -87,6 +103,8 @@ func (s coreStatusSnapshot) localSenderTotals() senderTotals {
 		opportunistic:      s.opportunistic,
 		tailEvents:         s.tailEvents,
 		tailBytes:          s.tailBytes,
+		bulkEntries:        s.bulkEntries,
+		bulkExits:          s.bulkExits,
 	}
 }
 
@@ -95,6 +113,7 @@ func senderTotalsFromPeer(status senderStatus) senderTotals {
 		logicalTX:          status.LogicalTX,
 		legTX:              status.LegTX,
 		legTXF:             status.LegTXFrames,
+		legCopyTX:          status.LegCopyTX,
 		fallbackBytes:      status.FallbackBytes,
 		fallbackFrames:     status.FallbackFrames,
 		fallbackEvents:     status.FallbackEvents,
@@ -105,12 +124,32 @@ func senderTotalsFromPeer(status senderStatus) senderTotals {
 		opportunistic:      status.OpportunisticEvents,
 		tailEvents:         status.TailEvents,
 		tailBytes:          status.TailBytes,
+		bulkEntries:        status.BulkEntries,
+		bulkExits:          status.BulkExits,
 	}
 }
 
 func (c *coreTrafficCounters) add(other coreTrafficCounters) {
 	c.logicalTX += other.logicalTX
 	c.logicalRX += other.logicalRX
+	c.datagramTX += other.datagramTX
+	c.datagramRX += other.datagramRX
+	c.datagramUsed += other.datagramUsed
+	c.datagramData += other.datagramData
+	c.datagramRepairs += other.datagramRepairs
+	c.datagramRepairBytes += other.datagramRepairBytes
+	c.datagramStream += other.datagramStream
+	c.datagramParity += other.datagramParity
+	c.datagramParityRX += other.datagramParityRX
+	c.datagramDecoded += other.datagramDecoded
+	c.datagramRepaired += other.datagramRepaired
+	c.datagramRepairWait += other.datagramRepairWait
+	c.datagramSpurious += other.datagramSpurious
+	c.datagramRepairMax = max(c.datagramRepairMax, other.datagramRepairMax)
+	for index := range c.legDatagramRX {
+		c.legDatagramRX[index] += other.legDatagramRX[index]
+		c.legDatagramUsed[index] += other.legDatagramUsed[index]
+	}
 	for index := range c.legTX {
 		c.legJoins[index] += other.legJoins[index]
 		c.legTX[index] += other.legTX[index]
@@ -119,6 +158,7 @@ func (c *coreTrafficCounters) add(other coreTrafficCounters) {
 		c.legRXF[index] += other.legRXF[index]
 		c.legFBTX[index] += other.legFBTX[index]
 		c.legFBRX[index] += other.legFBRX[index]
+		c.legCopyTX[index] += other.legCopyTX[index]
 	}
 }
 
@@ -128,11 +168,13 @@ type coreStatusSnapshot struct {
 	active             bool
 	activation         activationInfo
 	activationAt       time.Time
-	legPresent         [2]bool
-	legBacklog         [2]int64
-	legWriting         [2]int64
-	legWriteBlock      [2]time.Duration
-	legPeak            [2]int64
+	bulkEntries        uint64
+	bulkExits          uint64
+	legPresent         [maxLegs]bool
+	legBacklog         [maxLegs]int64
+	legWriting         [maxLegs]int64
+	legWriteBlock      [maxLegs]time.Duration
+	legPeak            [maxLegs]int64
 	replayBytes        int64
 	replayPeak         int64
 	reorderBytes       int64
@@ -145,23 +187,27 @@ type coreStatusSnapshot struct {
 	replayTimeouts     uint64
 	backpressureEvents uint64
 	backpressureNanos  uint64
-	legFailures        [2]uint64
+	legFailures        [maxLegs]uint64
 	opportunistic      uint64
 	tailEvents         uint64
 	tailBytes          uint64
 	unsentLimit        uint64
 	historyLimit       uint64
-	legOutstanding     [2]uint64
-	legPipeline        [2]uint64
+	legOutstanding     [maxLegs]uint64
+	legPipeline        [maxLegs]uint64
 	peerSender         peerSenderStatus
-	rtt                [2]legRTTSnapshot
+	rtt                [maxLegs]legRTTSnapshot
 	failure            string
 	failureAt          time.Time
+	send               statusFlowSend
+	receive            statusFlowReceive
 }
 
 func (c *mpCore) statusSnapshot() coreStatusSnapshot {
 	snapshot := coreStatusSnapshot{
 		active:             c.active.Load(),
+		bulkEntries:        c.bulkEntries.Load(),
+		bulkExits:          c.bulkExits.Load(),
 		reorderBytes:       c.reorderBytes.Load(),
 		reorderFrames:      c.reorderCount.Load(),
 		replayPeak:         c.replayPeak.Load(),
@@ -188,6 +234,7 @@ func (c *mpCore) statusSnapshot() coreStatusSnapshot {
 	snapshot.dataMode = c.dataModeLocked()
 	snapshot.unsentLimit = c.unsentLimitLocked()
 	snapshot.historyLimit = c.historyLimitLocked(now)
+	snapshot.send, snapshot.receive = c.flowPipelineLocked(now)
 	for index := range snapshot.legOutstanding {
 		if leg := c.getLeg(uint8(index)); leg != nil {
 			snapshot.legOutstanding[index] = leg.path.Outstanding()
@@ -210,7 +257,24 @@ func (c *mpCore) statusSnapshot() coreStatusSnapshot {
 		snapshot.counters.legRXF[index] = c.legCounters[index].rxFrames.Load()
 		snapshot.counters.legFBTX[index] = c.legCounters[index].feedbackTX.Load()
 		snapshot.counters.legFBRX[index] = c.legCounters[index].feedbackRX.Load()
+		snapshot.counters.legCopyTX[index] = c.legCounters[index].copyBytes.Load()
+		snapshot.counters.legDatagramRX[index] = c.legCounters[index].datagramRX.Load()
+		snapshot.counters.legDatagramUsed[index] = c.legCounters[index].datagramUsed.Load()
 	}
+	snapshot.counters.datagramTX = c.datagramTX.Load()
+	snapshot.counters.datagramRX = c.datagramRX.Load()
+	snapshot.counters.datagramUsed = c.datagramUsed.Load()
+	snapshot.counters.datagramData = c.datagramOnlyB.Load()
+	snapshot.counters.datagramRepairs = c.datagramRepairE.Load()
+	snapshot.counters.datagramRepairBytes = c.datagramRepairB.Load()
+	snapshot.counters.datagramStream = c.datagramStreamB.Load()
+	snapshot.counters.datagramParity = c.datagramParityB.Load()
+	snapshot.counters.datagramParityRX = c.datagramParityRX.Load()
+	snapshot.counters.datagramDecoded = c.datagramDecodedB.Load()
+	snapshot.counters.datagramRepaired = c.datagramRepaired.Load()
+	snapshot.counters.datagramRepairWait = c.datagramRepairWait.Load()
+	snapshot.counters.datagramSpurious = c.datagramSpurious.Load()
+	snapshot.counters.datagramRepairMax = c.datagramRepairMax.Load()
 	c.activationMu.Lock()
 	snapshot.activation = c.activation
 	snapshot.activationAt = c.activationAt
@@ -229,22 +293,12 @@ func (c *mpCore) statusSnapshot() coreStatusSnapshot {
 }
 
 type statusSession struct {
-	parent       *outboundStatus
-	id           string
-	destination  string
-	startedAt    time.Time
-	core         *mpCore
-	leg1Phase    atomic.Int32
-	leg1Attempts atomic.Uint64
-	// When leg1 last carried this session's data in each direction (client
-	// sent, client received); sampleAccess.
-	leg1SentAt, leg1ReceivedAt time.Time
+	parent      *outboundStatus
+	id          string
+	destination string
+	startedAt   time.Time
+	core        *mpCore
 }
-
-// statusLeg1Hold is how long after leg1 last carried a session's data the
-// node still reports that session aggregating or saving leg0 traffic, so a
-// transfer arriving in bursts does not flip the state every second.
-const statusLeg1Hold = 3 * time.Second
 
 // remoteDeliveryActiveWindow is how long after its bytes on a leg last
 // advanced a connection's remote estimates still describe that leg. Remote
@@ -255,42 +309,25 @@ func statusSessionID(id [16]byte) string {
 	return hex.EncodeToString(id[:4])
 }
 
-func (s *statusSession) setLeg1Phase(phase int32) {
-	if s != nil {
-		s.leg1Phase.Store(phase)
-	}
-}
-
-func (s *statusSession) beginLeg1Attempt() {
-	if s == nil {
-		return
-	}
-	s.leg1Attempts.Add(1)
-	s.leg1Phase.Store(leg1PhaseConnecting)
-}
-
 func (s *statusSession) recordLegError(legID uint8, stage string, err error) {
 	if s == nil || err == nil {
 		return
 	}
-	attempt := uint64(0)
-	if legID == 1 {
-		attempt = s.leg1Attempts.Load()
-	}
-	s.parent.recordLegError(legID, stage, s.destination, s.id[:8], attempt, err, time.Now())
+	s.parent.recordLegError(legID, stage, s.destination, s.id[:8], 0, err, time.Now())
 }
 
 type outboundStatusConfig struct {
 	recovery         *recoveryClient
 	tag              string
 	aggregation      string
-	udpOutbound      string
 	tcpFastOpen      bool
 	handshakeTimeout time.Duration
-	legTags          [2]string
-	legTypes         [2]string
+	legTags          [maxLegs]string
+	legTypes         [maxLegs]string
 	cfg              coreConfig
 	policy           sessionPolicy
+	serverProtocol   func() int
+	attempts         func(int) uint64
 }
 
 type statusErrorEvent struct {
@@ -313,8 +350,88 @@ func (e statusErrorEvent) visible() bool {
 }
 
 type udpTrafficCounters struct {
-	txBytes atomic.Uint64
-	rxBytes atomic.Uint64
+	txBytes  atomic.Uint64
+	rxBytes  atomic.Uint64
+	copyTX   atomic.Uint64 // duplicates of small associations
+	rxCopies atomic.Uint64 // datagram fragments received on this leg, copies included
+	rxFirst  atomic.Uint64 // of those, fragments that completed their datagram
+}
+
+// byteCounters counts the bytes of one leg, per direction.
+type byteCounters struct {
+	tx, rx atomic.Uint64
+}
+
+func (b *byteCounters) load() statusTraffic {
+	return statusTraffic{TXBytes: b.tx.Load(), RXBytes: b.rx.Load()}
+}
+
+// countedConn counts every byte Multipath writes to and reads from a child
+// connection of a leg: hellos, frame headers, control frames, health checks
+// and datagrams as well as data. The child's own protocol (encryption,
+// headers, retransmissions) lies below it.
+type countedConn struct {
+	net.Conn
+	counter *byteCounters
+}
+
+func (c *countedConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		c.counter.rx.Add(uint64(n))
+	}
+	return n, err
+}
+
+func (c *countedConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		c.counter.tx.Add(uint64(n))
+	}
+	return n, err
+}
+
+// Upstream and ReaderReplaceable let N.CastReader and common.Cast reach the
+// child connection (setLegLowWatermark, early-write detection). Writes stay
+// counted here; CloseWrite half-closes the child at session shutdown.
+func (c *countedConn) Upstream() any           { return c.Conn }
+func (c *countedConn) ReaderReplaceable() bool { return true }
+func (c *countedConn) CloseWrite() error       { return closeWrite(c.Conn) }
+
+// countLeg returns conn, a child connection of leg id, counting its bytes
+// for the status page.
+func (s *outboundStatus) countLeg(id byte, conn net.Conn) net.Conn {
+	if s == nil || conn == nil || id >= maxLegs {
+		return conn
+	}
+	return &countedConn{Conn: conn, counter: &s.legWire[id]}
+}
+
+// countDatagramData counts the payload of a datagram of TCP session data,
+// or of its FEC parity, sent or received on leg id: without loss, parity
+// takes the place of the copies the other legs would carry.
+func (s *outboundStatus) countDatagramData(id byte, rx bool, bytes int) {
+	if s == nil || id >= maxLegs || bytes <= 0 {
+		return
+	}
+	if rx {
+		s.legDatagram[id].rx.Add(uint64(bytes))
+	} else {
+		s.legDatagram[id].tx.Add(uint64(bytes))
+	}
+}
+
+// countRecoveryCopy counts a relayed UDP fragment arriving on leg; first
+// marks the one that completed its datagram, before any other copy.
+func (s *outboundStatus) countRecoveryCopy(leg byte, first bool) {
+	if s == nil || leg >= maxLegs {
+		return
+	}
+	if first {
+		s.udpLegCounters[leg].rxFirst.Add(1)
+	} else {
+		s.udpLegCounters[leg].rxCopies.Add(1)
+	}
 }
 
 type outboundStatus struct {
@@ -327,12 +444,18 @@ type outboundStatus struct {
 	closed          coreTrafficCounters
 	closedSender    senderTotals
 	closedRemote    senderTotals
-	closedAttempts  uint64
 	connectionsMade uint64
-	legErrors       [2]statusErrorEvent
+	legErrors       [maxLegs]statusErrorEvent
 	udpCounters     udpTrafficCounters
-	udpLegCounters  [2]udpTrafficCounters
-	previousUDPLegs [2]statusTraffic
+	udpLegCounters  [maxLegs]udpTrafficCounters
+	previousUDPLegs [maxLegs]statusTraffic
+	// legDatagram is the TCP data that went as datagrams on each leg
+	// (small_flow_datagrams), FEC parity included, payload only; legWire
+	// every byte Multipath wrote to or read from the leg's child
+	// connections.
+	legDatagram          [maxLegs]byteCounters
+	previousDatagramLegs [maxLegs]statusTraffic
+	legWire              [maxLegs]byteCounters
 
 	sampleAccess      sync.Mutex
 	lastSample        time.Time
@@ -340,11 +463,11 @@ type outboundStatus struct {
 	previousUDP       statusTraffic
 	previousSessions  map[string]coreTrafficCounters
 	peakLogical       statusPeakRate
-	peakLeg           [2]statusPeakRate
+	peakLeg           [maxLegs]statusPeakRate
 	peakReplayLocal   int64
 	peakReplayRemote  int64
-	peakLegBacklog    [2]int64
-	peakRemoteBacklog [2]int64
+	peakLegBacklog    [maxLegs]int64
+	peakRemoteBacklog [maxLegs]int64
 
 	stop      chan struct{}
 	done      chan struct{}
@@ -363,7 +486,7 @@ func newOutboundStatus(file string, config outboundStatusConfig) *outboundStatus
 	}
 }
 
-func (s *outboundStatus) addSession(id [16]byte, destination string, core *mpCore, phase int32) *statusSession {
+func (s *outboundStatus) addSession(id [16]byte, destination string, core *mpCore) *statusSession {
 	session := &statusSession{
 		parent:      s,
 		id:          hex.EncodeToString(id[:]),
@@ -371,7 +494,6 @@ func (s *outboundStatus) addSession(id [16]byte, destination string, core *mpCor
 		startedAt:   time.Now(),
 		core:        core,
 	}
-	session.leg1Phase.Store(phase)
 	s.access.Lock()
 	s.sessions[session.id] = session
 	s.connectionsMade++
@@ -393,7 +515,6 @@ func (s *outboundStatus) removeSession(session *statusSession) {
 		if finalSnapshot.peerSender.status.Sequence > 0 {
 			s.closedRemote.add(senderTotalsFromPeer(finalSnapshot.peerSender.status))
 		}
-		s.closedAttempts += session.leg1Attempts.Load()
 	}
 	s.access.Unlock()
 }
@@ -423,7 +544,7 @@ func classifyStatusError(err error) (category string, transient bool, harmless b
 }
 
 func (s *outboundStatus) recordLegError(legID uint8, stage string, destination string, sessionID string, attempt uint64, err error, at time.Time) {
-	if s == nil || err == nil || legID > 1 {
+	if s == nil || err == nil || legID >= maxLegs {
 		return
 	}
 	category, transient, harmless := classifyStatusError(err)
@@ -468,14 +589,21 @@ func (s *outboundStatus) countUDPTX(bytes int64) {
 	}
 }
 
-func (s *outboundStatus) countRecoveryUDP(id byte, rx bool, bytes int64) {
-	if s == nil || id > 1 || bytes <= 0 {
+// countRecoveryUDP counts a relayed datagram on a leg. A sent duplicate of
+// a small association counts on its leg, as a copy, but not as UDP traffic
+// of the node.
+func (s *outboundStatus) countRecoveryUDP(id byte, rx bool, bytes int64, duplicate bool) {
+	if s == nil || id >= maxLegs || bytes <= 0 {
 		return
 	}
-	if rx {
+	switch {
+	case rx:
 		s.countUDPRX(bytes)
 		s.udpLegCounters[id].rxBytes.Add(uint64(bytes))
-	} else {
+	case duplicate:
+		s.udpLegCounters[id].txBytes.Add(uint64(bytes))
+		s.udpLegCounters[id].copyTX.Add(uint64(bytes))
+	default:
 		s.countUDPTX(bytes)
 		s.udpLegCounters[id].txBytes.Add(uint64(bytes))
 	}
@@ -516,15 +644,11 @@ type statusFrames struct {
 	RX uint64 `json:"rx"`
 }
 
+// statusActivation is the latest time a flow became bulk.
 type statusActivation struct {
 	Reason             string `json:"reason"`
 	At                 string `json:"at"`
-	CurrentBytes       uint64 `json:"current_bytes,omitempty"`
-	ThresholdBytes     uint64 `json:"threshold_bytes,omitempty"`
-	WindowBytes        uint64 `json:"window_bytes,omitempty"`
-	RateBytesPS        uint64 `json:"rate_bytes_per_second,omitempty"`
 	ThresholdBytesPS   uint64 `json:"threshold_bytes_per_second,omitempty"`
-	MinRateBytesPS     uint64 `json:"min_rate_bytes_per_second,omitempty"`
 	ElapsedMS          int64  `json:"elapsed_ms,omitempty"`
 	BacklogBytes       int64  `json:"backlog_bytes,omitempty"`
 	QueueBytes         int64  `json:"queue_bytes,omitempty"`
@@ -532,38 +656,21 @@ type statusActivation struct {
 }
 
 type statusParameters struct {
-	FrameSize          int                       `json:"frame_size"`
-	MemoryLimitBytes   int64                     `json:"memory_limit_bytes"`
-	HandshakeTimeoutMS int64                     `json:"handshake_timeout_ms"`
-	Upload             statusDirectionParameters `json:"upload"`
-	Download           statusDirectionParameters `json:"download"`
-}
-type statusDirectionParameters struct {
-	AggregationEnabled          bool    `json:"aggregation_enabled"`
-	Leg0TrafficSaving           bool    `json:"leg0_traffic_saving"`
-	ActivationOnQueue           bool    `json:"activation_on_queue"`
-	ActivationThresholdMbps     uint64  `json:"activation_threshold_mbps"`
-	ActivationAfterBytes        uint64  `json:"activation_after_bytes"`
-	ActivationAfterBytesMinMbps uint64  `json:"activation_after_bytes_min_mbps"`
-	ActivationWindowMS          int64   `json:"activation_window_ms"`
-	QueueFrames                 uint32  `json:"queue_frames"`
-	QueueBytes                  uint64  `json:"queue_bytes"`
-	SendBufferBytes             uint64  `json:"send_buffer_bytes"`
-	ReceiveWindowBytes          uint64  `json:"receive_window_bytes"`
-	PathStallTimeoutMinMS       int64   `json:"path_stall_timeout_min_ms"`
-	EffectiveSendBufferBytes    *uint64 `json:"effective_send_buffer_bytes,omitempty"`
-	EffectiveReceiveWindowBytes *uint64 `json:"effective_receive_window_bytes,omitempty"`
-}
-
-func directionParameters(p directionPolicy, frame int) statusDirectionParameters {
-	p = p.normalized()
-	return statusDirectionParameters{
-		AggregationEnabled: p.AggregationEnabled, Leg0TrafficSaving: p.Leg0TrafficSaving,
-		ActivationOnQueue: p.ActivationOnQueue, ActivationThresholdMbps: p.ThresholdBytesPS * 8 / 1_000_000,
-		ActivationAfterBytes: p.ActivationAfterBytes, ActivationAfterBytesMinMbps: p.ActivationAfterBytesMinBytesPS * 8 / 1_000_000,
-		ActivationWindowMS: p.ActivationWindow.Milliseconds(), QueueFrames: p.QueueFrames, QueueBytes: uint64(p.QueueFrames) * uint64(frame),
-		SendBufferBytes: p.SendBufferBytes, ReceiveWindowBytes: p.ReceiveWindowBytes, PathStallTimeoutMinMS: p.PathStallTimeoutMin.Milliseconds(),
-	}
+	FrameSize             int    `json:"frame_size"`
+	MemoryLimitBytes      int64  `json:"memory_limit_bytes"`
+	HandshakeTimeoutMS    int64  `json:"handshake_timeout_ms"`
+	SmallFlowMbps         uint64 `json:"small_flow_mbps"`
+	BulkFallback          bool   `json:"bulk_fallback"`
+	QueueFrames           uint32 `json:"queue_frames"`
+	QueueBytes            uint64 `json:"queue_bytes"`
+	SendBufferBytes       uint64 `json:"send_buffer_bytes"`
+	ReceiveWindowBytes    uint64 `json:"receive_window_bytes"`
+	PathStallTimeoutMinMS int64  `json:"path_stall_timeout_min_ms"`
+	// Effective limits: local ones, and the server's from its latest report.
+	UploadSendBufferBytes      uint64  `json:"upload_send_buffer_bytes"`
+	DownloadReceiveWindowBytes uint64  `json:"download_receive_window_bytes"`
+	DownloadSendBufferBytes    *uint64 `json:"download_send_buffer_bytes,omitempty"`
+	UploadReceiveWindowBytes   *uint64 `json:"upload_receive_window_bytes,omitempty"`
 }
 
 type statusMemory struct {
@@ -598,7 +705,9 @@ type statusSenderDiagnostics struct {
 	FallbackBytes            uint64 `json:"fallback_bytes"`
 	FallbackFrames           uint64 `json:"fallback_frames"`
 	FallbackEvents           uint64 `json:"fallback_events"`
-	Leg1TXBytes              uint64 `json:"leg1_tx_bytes"`
+	CopyBytes                uint64 `json:"copy_bytes"`
+	BulkEntries              uint64 `json:"bulk_entries"`
+	BulkExits                uint64 `json:"bulk_exits"`
 	ReplayTimeouts           uint64 `json:"replay_timeouts"`
 	BackpressureEvents       uint64 `json:"backpressure_events"`
 	BackpressureDurationMS   uint64 `json:"backpressure_duration_ms"`
@@ -615,114 +724,191 @@ type statusSenderDiagnostics struct {
 	TailReinjectionBytes      uint64 `json:"tail_reinjection_bytes"`
 }
 
-type statusLogical struct {
-	UploadStates             map[string]int          `json:"upload_states"`
-	DownloadStates           map[string]int          `json:"download_states"`
-	State                    string                  `json:"state"`
-	Connections              int                     `json:"connections"`
-	ConnectionsTotal         uint64                  `json:"connections_total"`
-	PreferredOnlyConnections int                     `json:"preferred_only_connections"`
-	TXAggregatingConnections int                     `json:"tx_aggregating_connections"`
-	RXAggregatingConnections int                     `json:"rx_aggregating_connections"`
-	BoosterDegraded          int                     `json:"booster_degraded_connections"`
-	Current                  statusRate              `json:"current"`
-	Peak                     statusPeakRate          `json:"peak"`
-	Cumulative               statusTraffic           `json:"cumulative"`
-	SendBufferBytes          int64                   `json:"replay_bytes"`
-	ReorderBytes             int64                   `json:"reorder_bytes"`
-	ReorderFrames            int64                   `json:"reorder_pages"`
-	ReorderPeakBytes         int64                   `json:"reorder_peak_bytes"`
-	ReorderPeakFrames        int64                   `json:"reorder_peak_pages"`
-	LocalSender              statusSenderDiagnostics `json:"local_sender"`
-	RemoteSender             statusSenderDiagnostics `json:"remote_sender"`
-	LastActivation           *statusActivation       `json:"last_activation,omitempty"`
+// statusDatagrams describes the TCP data sent as datagrams
+// (small_flow_datagrams). TXBytes counts every leg's data datagrams,
+// repairs included; DataBytes the data sent this way, once. RepairBytes
+// were resent as datagrams (Repairs pieces), StreamBytes resent on a stream
+// after the datagrams failed. UsedBytes are received bytes no other copy
+// had delivered yet.
+type statusDatagrams struct {
+	TXBytes     uint64 `json:"tx_bytes"`
+	RXBytes     uint64 `json:"rx_bytes"`
+	UsedBytes   uint64 `json:"used_bytes"`
+	DataBytes   uint64 `json:"data_bytes"`
+	Repairs     uint64 `json:"repairs"`
+	RepairBytes uint64 `json:"repair_bytes"`
+	StreamBytes uint64 `json:"stream_bytes"`
+	// ParityBytes were sent (small_flow_fec, every leg), ParityRXBytes
+	// received, DecodedBytes recovered from parity. Repaired pieces were acknowledged after a repair,
+	// RepairWaitMS on average and RepairWaitMaxMS at most after their
+	// first transmission; Spurious of them were acknowledged too soon for
+	// the repair to have arrived.
+	ParityBytes     uint64  `json:"parity_bytes"`
+	ParityRXBytes   uint64  `json:"parity_rx_bytes"`
+	DecodedBytes    uint64  `json:"decoded_bytes"`
+	Repaired        uint64  `json:"repaired"`
+	RepairWaitMS    float64 `json:"repair_wait_ms"`
+	RepairWaitMaxMS float64 `json:"repair_wait_max_ms"`
+	Spurious        uint64  `json:"spurious"`
 }
 
+// statusUDP describes the relayed UDP associations: small ones are
+// duplicated on every leg carrying small flows, bulk ones use one leg.
+type statusUDP struct {
+	Associations int  `json:"associations"`
+	SmallUp      int  `json:"small_up"`
+	BulkUp       int  `json:"bulk_up"`
+	Direct       bool `json:"direct"`
+}
+
+type statusLogical struct {
+	UploadStates     map[string]int `json:"upload_states"`
+	DownloadStates   map[string]int `json:"download_states"`
+	State            string         `json:"state"`
+	Connections      int            `json:"connections"`
+	ConnectionsTotal uint64         `json:"connections_total"`
+	Current          statusRate     `json:"current"`
+	Peak             statusPeakRate `json:"peak"`
+	Cumulative       statusTraffic  `json:"cumulative"`
+	CopyCumulative   statusTraffic  `json:"copy_cumulative"`
+	// Datagrams counts this node's datagram copies of TCP data
+	// (small_flow_datagrams); absent while none were sent or received.
+	Datagrams        *statusDatagrams        `json:"datagrams,omitempty"`
+	UDP              statusUDP               `json:"udp"`
+	SendBufferBytes  int64                   `json:"replay_bytes"`
+	ReorderBytes     int64                   `json:"reorder_bytes"`
+	ReorderFrames    int64                   `json:"reorder_pages"`
+	ReorderPeakBytes int64                   `json:"reorder_peak_bytes"`
+	ReorderPeakPages int64                   `json:"reorder_peak_pages"`
+	LocalSender      statusSenderDiagnostics `json:"local_sender"`
+	RemoteSender     statusSenderDiagnostics `json:"remote_sender"`
+	LastBulk         *statusActivation       `json:"last_bulk,omitempty"`
+	TopFlows         []statusFlow            `json:"top_flows"`
+}
+
+// statusFlow is one TCP connection: its state in each direction (small,
+// bulk, failover, unknown) and its traffic on each leg.
 type statusFlow struct {
-	SessionID    string        `json:"session_id"`
-	Destination  string        `json:"destination"`
-	StartedAt    string        `json:"started_at"`
-	AgeSeconds   int64         `json:"age_seconds"`
-	State        string        `json:"state"`
-	Current      statusRate    `json:"current"`
-	Cumulative   statusTraffic `json:"cumulative"`
-	BacklogBytes int64         `json:"backlog_bytes"`
+	SessionID     string              `json:"session_id"`
+	Destination   string              `json:"destination"`
+	StartedAt     string              `json:"started_at"`
+	AgeSeconds    int64               `json:"age_seconds"`
+	UploadState   string              `json:"upload_state"`
+	DownloadState string              `json:"download_state"`
+	BulkExits     uint64              `json:"bulk_exits"`
+	Current       statusRate          `json:"current"`
+	Cumulative    statusTraffic       `json:"cumulative"`
+	Legs          [maxLegs]statusRate `json:"legs"`
+	LegsPresent   [maxLegs]bool       `json:"legs_present"`
+	BacklogBytes  int64               `json:"backlog_bytes"`
+	// Send and Receive are this end's buffers of the connection and its
+	// legs' send pointers and lags (see status_flow.go).
+	Send    statusFlowSend    `json:"send"`
+	Receive statusFlowReceive `json:"receive"`
 }
 
 type statusLeg struct {
-	RemoteDeliveryRate      uint64         `json:"remote_delivery_bytes_per_second"`
-	RemoteDeliveryRTT       uint64         `json:"remote_delivery_rtt_max_ms"`
-	RemoteMinimumRTT        uint64         `json:"remote_delivery_rtt_min_ms"`
-	RemotePipelineLimit     uint64         `json:"remote_pipeline_limit_bytes"`
-	RemoteOutstanding       uint64         `json:"remote_outstanding_bytes"`
-	PipelineLimit           uint64         `json:"pipeline_limit_bytes"`
-	Outstanding             uint64         `json:"outstanding_bytes"`
-	FeedbackFramesSent      uint64         `json:"feedback_frames_sent"`
-	FeedbackFramesReceived  uint64         `json:"feedback_frames_received"`
-	ID                      int            `json:"id"`
-	Tag                     string         `json:"tag"`
-	Type                    string         `json:"type"`
-	Role                    string         `json:"role"`
-	State                   string         `json:"state"`
-	Connections             int            `json:"connections"`
-	CarryingConnections     int            `json:"carrying_connections"`
-	StandbyConnections      int            `json:"standby_connections"`
-	ConnectingConnections   int            `json:"connecting_connections"`
-	RetryingConnections     int            `json:"retrying_connections"`
-	Current                 statusRate     `json:"current"`
-	Peak                    statusPeakRate `json:"peak"`
-	Cumulative              statusTraffic  `json:"cumulative"`
-	Frames                  statusFrames   `json:"frames"`
-	BacklogBytes            int64          `json:"backlog_bytes"`
-	WritingBytes            int64          `json:"writing_bytes"`
-	WriteBlockedMS          int64          `json:"write_blocked_ms"`
-	PeakBacklogBytes        int64          `json:"peak_backlog_bytes"`
-	RemoteBacklogBytes      int64          `json:"remote_backlog_bytes"`
-	RemoteWritingBytes      int64          `json:"remote_writing_bytes"`
-	RemoteWriteBlockedMS    int64          `json:"remote_write_blocked_ms"`
-	RemotePeakBacklogBytes  int64          `json:"remote_peak_backlog_bytes"`
-	QueueBytesPerConnection int64          `json:"queue_bytes_per_connection"`
-	JoinCount               uint64         `json:"join_count"`
-	AttemptCount            uint64         `json:"attempt_count"`
-	UDPSelected             bool           `json:"udp_selected"`
-	UDPCurrent              statusRate     `json:"udp_current"`
-	UDPCumulative           statusTraffic  `json:"udp_cumulative"`
-	LastError               string         `json:"last_error,omitempty"`
-	LastErrorSource         string         `json:"last_error_source,omitempty"`
-	LastErrorAt             string         `json:"last_error_at,omitempty"`
-	LastErrorCategory       string         `json:"last_error_category,omitempty"`
-	LastErrorStage          string         `json:"last_error_stage,omitempty"`
-	LastErrorDestination    string         `json:"last_error_destination,omitempty"`
-	LastErrorSessionID      string         `json:"last_error_session_id,omitempty"`
-	LastErrorAttempt        uint64         `json:"last_error_attempt,omitempty"`
-	ErrorCount              uint64         `json:"error_count"`
-	RemoteFailureCount      uint64         `json:"remote_failure_count"`
-	RemoteLastFailureStage  string         `json:"remote_last_failure_stage,omitempty"`
-	RTTLatestMS             float64        `json:"rtt_latest_ms"`
-	RTTAverageMS            float64        `json:"rtt_average_ms"`
-	RTTEWMAMS               float64        `json:"rtt_ewma_ms"`
-	RTTMinMS                float64        `json:"rtt_min_ms"`
-	RTTMaxMS                float64        `json:"rtt_max_ms"`
-	RTTJitterMS             float64        `json:"rtt_jitter_ms"`
-	RTTSamples              uint64         `json:"rtt_samples"`
-	ProbeSent               uint64         `json:"probe_sent"`
-	ProbeTimeout            uint64         `json:"probe_timeout"`
-	LastErrorTransient      bool           `json:"last_error_transient"`
-	LastErrorHarmless       bool           `json:"last_error_harmless"`
-	TopFlows                []statusFlow   `json:"top_flows"`
+	RemoteDeliveryRate     uint64         `json:"remote_delivery_bytes_per_second"`
+	RemoteDeliveryRTT      uint64         `json:"remote_delivery_rtt_max_ms"`
+	RemoteMinimumRTT       uint64         `json:"remote_delivery_rtt_min_ms"`
+	RemotePipelineLimit    uint64         `json:"remote_pipeline_limit_bytes"`
+	RemoteOutstanding      uint64         `json:"remote_outstanding_bytes"`
+	PipelineLimit          uint64         `json:"pipeline_limit_bytes"`
+	Outstanding            uint64         `json:"outstanding_bytes"`
+	FeedbackFramesSent     uint64         `json:"feedback_frames_sent"`
+	FeedbackFramesReceived uint64         `json:"feedback_frames_received"`
+	ID                     int            `json:"id"`
+	Tag                    string         `json:"tag"`
+	Type                   string         `json:"type"`
+	UploadMode             string         `json:"upload_mode"`
+	DownloadMode           string         `json:"download_mode"`
+	OnDemand               bool           `json:"on_demand"` // a backup in both directions: attaches when needed
+	State                  string         `json:"state"`
+	Connections            int            `json:"connections"`
+	CarryingConnections    int            `json:"carrying_connections"`
+	Current                statusRate     `json:"current"`
+	Peak                   statusPeakRate `json:"peak"`
+	// Cumulative is the application data on this leg: TCP data on its
+	// streams and as datagrams, and relayed UDP, copies and FEC parity
+	// included.
+	// WireCumulative is every byte Multipath sent and received on it: also
+	// hellos, frame headers, control frames, feedback, health checks and
+	// datagram headers.
+	Cumulative     statusTraffic `json:"cumulative"`
+	WireCumulative statusTraffic `json:"wire_cumulative"`
+	// Copies of small flows within Cumulative: sent by this side (TX) and
+	// by the server (RX, from its reports).
+	CopyCumulative         statusTraffic `json:"copy_cumulative"`
+	Frames                 statusFrames  `json:"frames"`
+	BacklogBytes           int64         `json:"backlog_bytes"`
+	WritingBytes           int64         `json:"writing_bytes"`
+	WriteBlockedMS         int64         `json:"write_blocked_ms"`
+	PeakBacklogBytes       int64         `json:"peak_backlog_bytes"`
+	RemoteBacklogBytes     int64         `json:"remote_backlog_bytes"`
+	RemoteWritingBytes     int64         `json:"remote_writing_bytes"`
+	RemoteWriteBlockedMS   int64         `json:"remote_write_blocked_ms"`
+	RemotePeakBacklogBytes int64         `json:"remote_peak_backlog_bytes"`
+	JoinCount              uint64        `json:"join_count"`
+	AttemptCount           uint64        `json:"attempt_count"`
+	UDPUp                  bool          `json:"udp_up"`   // bulk UDP of the client goes here
+	UDPDown                bool          `json:"udp_down"` // bulk UDP of the server goes here
+	UDPCurrent             statusRate    `json:"udp_current"`
+	UDPCumulative          statusTraffic `json:"udp_cumulative"`
+	UDPCopyTX              uint64        `json:"udp_copy_tx_bytes"`
+	// UDPQueueDrops counts datagrams (small associations' copies, datagram
+	// copies of TCP sessions) dropped because this leg's send queue was full.
+	UDPQueueDrops uint64 `json:"udp_queue_drops"`
+	// UDPReadDrops counts datagrams received on this leg and dropped because
+	// the queue between its reader and their handling was full.
+	UDPReadDrops uint64 `json:"udp_read_drops,omitempty"`
+	// UDPRXCopies counts relayed UDP fragments received on this leg, copies
+	// included; UDPRXFirst those that arrived before any other copy. For
+	// small associations, copies over the node's total first arrivals is
+	// the share this leg delivered, and its first share is how often it won.
+	UDPRXCopies uint64 `json:"udp_rx_copies"`
+	UDPRXFirst  uint64 `json:"udp_rx_first"`
+	// DatagramRX and DatagramUsed: payload bytes of datagram copies of TCP
+	// data received on this leg (small_flow_datagrams), and of those, bytes
+	// no other copy had delivered yet.
+	DatagramRX             uint64  `json:"datagram_rx_bytes,omitempty"`
+	DatagramUsed           uint64  `json:"datagram_used_bytes,omitempty"`
+	LastError              string  `json:"last_error,omitempty"`
+	LastErrorSource        string  `json:"last_error_source,omitempty"`
+	LastErrorAt            string  `json:"last_error_at,omitempty"`
+	LastErrorCategory      string  `json:"last_error_category,omitempty"`
+	LastErrorStage         string  `json:"last_error_stage,omitempty"`
+	LastErrorDestination   string  `json:"last_error_destination,omitempty"`
+	LastErrorSessionID     string  `json:"last_error_session_id,omitempty"`
+	LastErrorAttempt       uint64  `json:"last_error_attempt,omitempty"`
+	ErrorCount             uint64  `json:"error_count"`
+	RemoteFailureCount     uint64  `json:"remote_failure_count"`
+	RemoteLastFailureStage string  `json:"remote_last_failure_stage,omitempty"`
+	RTTLatestMS            float64 `json:"rtt_latest_ms"`
+	RTTAverageMS           float64 `json:"rtt_average_ms"`
+	RTTEWMAMS              float64 `json:"rtt_ewma_ms"`
+	RTTMinMS               float64 `json:"rtt_min_ms"`
+	RTTMaxMS               float64 `json:"rtt_max_ms"`
+	RTTJitterMS            float64 `json:"rtt_jitter_ms"`
+	RTTSamples             uint64  `json:"rtt_samples"`
+	ProbeSent              uint64  `json:"probe_sent"`
+	ProbeTimeout           uint64  `json:"probe_timeout"`
+	LastErrorTransient     bool    `json:"last_error_transient"`
+	LastErrorHarmless      bool    `json:"last_error_harmless"`
 }
 
 type statusNode struct {
-	Recovery    *recoveryStatus  `json:"recovery,omitempty"`
-	Tag         string           `json:"tag"`
-	Type        string           `json:"type"`
-	Aggregation string           `json:"aggregation_server"`
-	UDPOutbound string           `json:"udp_outbound"`
-	TCPFastOpen bool             `json:"tcp_fast_open"`
-	Parameters  statusParameters `json:"parameters"`
-	Memory      statusMemory     `json:"memory"`
-	Logical     statusLogical    `json:"logical"`
-	Legs        []statusLeg      `json:"legs"`
+	Recovery    *recoveryStatus `json:"recovery,omitempty"`
+	Tag         string          `json:"tag"`
+	Type        string          `json:"type"`
+	Aggregation string          `json:"aggregation_server"`
+	TCPFastOpen bool            `json:"tcp_fast_open"`
+	// ServerProtocol is the server's protocol version once a hello was
+	// accepted, -1 after it refused ours, absent before any handshake.
+	ServerProtocol int              `json:"server_protocol,omitempty"`
+	Parameters     statusParameters `json:"parameters"`
+	Memory         statusMemory     `json:"memory"`
+	Logical        statusLogical    `json:"logical"`
+	Legs           []statusLeg      `json:"legs"`
 }
 
 type statusDocument struct {
@@ -735,7 +921,8 @@ type statusDocument struct {
 type sampledSession struct {
 	session  *statusSession
 	snapshot coreStatusSnapshot
-	rates    [2]statusRate
+	rates    [maxLegs]statusRate
+	logical  statusRate
 }
 
 func counterRate(current, previous uint64, elapsed time.Duration) uint64 {
@@ -745,26 +932,17 @@ func counterRate(current, previous uint64, elapsed time.Duration) uint64 {
 	return uint64(float64(current-previous) / elapsed.Seconds())
 }
 
-func trafficRate(current, previous coreTrafficCounters, elapsed time.Duration) (statusRate, [2]statusRate) {
+func trafficRate(current, previous coreTrafficCounters, elapsed time.Duration) (statusRate, [maxLegs]statusRate) {
 	logical := statusRate{
 		TXBytesPS: counterRate(current.logicalTX, previous.logicalTX, elapsed),
 		RXBytesPS: counterRate(current.logicalRX, previous.logicalRX, elapsed),
 	}
-	var legs [2]statusRate
+	var legs [maxLegs]statusRate
 	for index := range legs {
 		legs[index] = statusRate{
 			TXBytesPS: counterRate(current.legTX[index], previous.legTX[index], elapsed),
 			RXBytesPS: counterRate(current.legRX[index], previous.legRX[index], elapsed),
 		}
-	}
-	return logical, legs
-}
-
-func senderRate(current, previous senderTotals, elapsed time.Duration) (uint64, [2]uint64) {
-	logical := counterRate(current.logicalTX, previous.logicalTX, elapsed)
-	var legs [2]uint64
-	for index := range legs {
-		legs[index] = counterRate(current.legTX[index], previous.legTX[index], elapsed)
 	}
 	return logical, legs
 }
@@ -784,33 +962,27 @@ func durationMilliseconds(value time.Duration) float64 {
 	return float64(value) / float64(time.Millisecond)
 }
 
+// flowLegRate is what a flow moves on all legs, copies included.
+func flowLegRate(flow statusFlow) (rate uint64) {
+	for _, leg := range flow.Legs {
+		rate += leg.TXBytesPS + leg.RXBytesPS
+	}
+	return rate
+}
+
 func activationStatus(info activationInfo, at time.Time) *statusActivation {
-	if at.IsZero() {
+	if at.IsZero() || info.Reason == activationReasonAlways {
 		return nil
 	}
 	return &statusActivation{
 		Reason:             string(info.Reason),
 		At:                 at.Format(time.RFC3339Nano),
-		CurrentBytes:       info.CurrentBytes,
-		ThresholdBytes:     info.ThresholdBytes,
-		WindowBytes:        info.WindowBytes,
-		RateBytesPS:        info.RateBytesPS,
 		ThresholdBytesPS:   info.ThresholdBytesPS,
-		MinRateBytesPS:     info.MinRateBytesPS,
 		ElapsedMS:          info.Elapsed.Milliseconds(),
 		BacklogBytes:       info.BacklogBytes,
 		QueueBytes:         info.QueueBytes,
 		RequiredDurationMS: info.RequiredDuration.Milliseconds(),
 	}
-}
-
-func attachedDataMode(mode uint64, boosterPresent bool) string {
-	if (mode == 2 || mode == 3) && !boosterPresent {
-		// Local absence invalidates an active remote mode but does not prove
-		// which fallback policy the peer has selected in the meantime.
-		return "unknown"
-	}
-	return dataModeName(mode)
 }
 
 func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
@@ -825,14 +997,12 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	totals := s.closed
 	localSenderTotals := s.closedSender
 	remoteSenderTotals := s.closedRemote
-	leg1Attempts := s.closedAttempts
 	connectionsMade := s.connectionsMade
 	legErrors := s.legErrors
 	s.access.Unlock()
 
 	snapshots := make([]sampledSession, 0, len(sessions))
 	for _, session := range sessions {
-		session.core.scheduleProbes(now)
 		snapshot := session.core.statusSnapshot()
 		totals.add(snapshot.counters)
 		localSenderTotals.add(snapshot.localSenderTotals())
@@ -852,7 +1022,7 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	}
 	if firstSample {
 		logicalRate = statusRate{}
-		legRates = [2]statusRate{}
+		legRates = [maxLegs]statusRate{}
 		udpRate = statusRate{}
 	}
 	logicalRate.TXBytesPS += udpRate.TXBytesPS
@@ -862,9 +1032,9 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	for index := range snapshots {
 		item := &snapshots[index]
 		previous, loaded := s.previousSessions[item.session.id]
-		_, item.rates = trafficRate(item.snapshot.counters, previous, elapsed)
+		item.logical, item.rates = trafficRate(item.snapshot.counters, previous, elapsed)
 		if !loaded || firstSample {
-			item.rates = [2]statusRate{}
+			item.logical, item.rates = statusRate{}, [maxLegs]statusRate{}
 		}
 		nextPreviousSessions[item.session.id] = item.snapshot.counters
 	}
@@ -874,14 +1044,14 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	s.previousSessions = nextPreviousSessions
 
 	memorySnapshot := s.config.cfg.Memory.snapshot()
+	policy := s.config.policy.Upload.normalized(s.config.cfg.FrameSize)
 	parameters := statusParameters{
 		FrameSize: s.config.cfg.FrameSize, MemoryLimitBytes: memorySnapshot.LimitBytes, HandshakeTimeoutMS: s.config.handshakeTimeout.Milliseconds(),
-		Upload:   directionParameters(s.config.policy.Upload, s.config.cfg.FrameSize),
-		Download: directionParameters(s.config.policy.Download, s.config.cfg.FrameSize),
+		SmallFlowMbps: policy.SmallBytesPS * 8 / 1_000_000, BulkFallback: policy.BulkFallback,
+		QueueFrames: policy.QueueFrames, QueueBytes: uint64(policy.QueueFrames) * uint64(s.config.cfg.FrameSize),
+		SendBufferBytes: policy.SendBufferBytes, ReceiveWindowBytes: policy.ReceiveWindowBytes, PathStallTimeoutMinMS: policy.PathStallTimeoutMin.Milliseconds(),
+		UploadSendBufferBytes: uint64(s.config.cfg.SendBufferBytes), DownloadReceiveWindowBytes: uint64(s.config.cfg.ReceiveWindowBytes),
 	}
-	localSend, localReceive := uint64(s.config.cfg.SendBufferBytes), uint64(s.config.cfg.ReceiveWindowBytes)
-	parameters.Upload.EffectiveSendBufferBytes = &localSend
-	parameters.Download.EffectiveReceiveWindowBytes = &localReceive
 
 	memory := statusMemory{
 		LimitBytes:             memorySnapshot.LimitBytes,
@@ -906,6 +1076,12 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	if !memorySnapshot.PressureSince.IsZero() {
 		memory.PressureSince = memorySnapshot.PressureSince.Format(time.RFC3339Nano)
 	}
+	sum := func(values [maxLegs]uint64) (total uint64) {
+		for _, value := range values {
+			total += value
+		}
+		return
+	}
 	logical := statusLogical{
 		UploadStates: make(map[string]int), DownloadStates: make(map[string]int),
 		Connections:      len(snapshots),
@@ -915,12 +1091,17 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			TXBytes: totals.logicalTX + udpTotals.TXBytes,
 			RXBytes: totals.logicalRX + udpTotals.RXBytes,
 		},
+		CopyCumulative: statusTraffic{TXBytes: sum(localSenderTotals.legCopyTX), RXBytes: sum(remoteSenderTotals.legCopyTX)},
+		Datagrams:      datagramStatus(totals),
+		TopFlows:       []statusFlow{},
 		LocalSender: statusSenderDiagnostics{
 			Available:                 true,
 			FallbackBytes:             localSenderTotals.fallbackBytes,
 			FallbackFrames:            localSenderTotals.fallbackFrames,
 			FallbackEvents:            localSenderTotals.fallbackEvents,
-			Leg1TXBytes:               localSenderTotals.legTX[1],
+			CopyBytes:                 sum(localSenderTotals.legCopyTX),
+			BulkEntries:               localSenderTotals.bulkEntries,
+			BulkExits:                 localSenderTotals.bulkExits,
 			ReplayTimeouts:            localSenderTotals.replayTimeouts,
 			BackpressureEvents:        localSenderTotals.backpressureEvents,
 			BackpressureDurationMS:    localSenderTotals.backpressureNanos / uint64(time.Millisecond),
@@ -934,11 +1115,13 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			MemoryBackpressureEvents:  memorySnapshot.BackpressureEvents,
 		},
 		RemoteSender: statusSenderDiagnostics{
-			Available:                 remoteSenderTotals.logicalTX > 0 || remoteSenderTotals.legFailures[0] > 0 || remoteSenderTotals.legFailures[1] > 0,
+			Available:                 remoteSenderTotals.logicalTX > 0 || sum(remoteSenderTotals.legFailures) > 0,
 			FallbackBytes:             remoteSenderTotals.fallbackBytes,
 			FallbackFrames:            remoteSenderTotals.fallbackFrames,
 			FallbackEvents:            remoteSenderTotals.fallbackEvents,
-			Leg1TXBytes:               remoteSenderTotals.legTX[1],
+			CopyBytes:                 sum(remoteSenderTotals.legCopyTX),
+			BulkEntries:               remoteSenderTotals.bulkEntries,
+			BulkExits:                 remoteSenderTotals.bulkExits,
 			ReplayTimeouts:            remoteSenderTotals.replayTimeouts,
 			BackpressureEvents:        remoteSenderTotals.backpressureEvents,
 			BackpressureDurationMS:    remoteSenderTotals.backpressureNanos / uint64(time.Millisecond),
@@ -947,86 +1130,90 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			TailReinjectionBytes:      remoteSenderTotals.tailBytes,
 		},
 	}
-	legs := []statusLeg{
-		{
-			ID: 0, Tag: s.config.legTags[0], Type: s.config.legTypes[0], Role: "preferred",
-			Current:                 legRates[0],
-			Cumulative:              statusTraffic{TXBytes: totals.legTX[0], RXBytes: totals.legRX[0]},
-			Frames:                  statusFrames{TX: totals.legTXF[0], RX: totals.legRXF[0]},
-			QueueBytesPerConnection: s.config.cfg.QueueBytes,
-			JoinCount:               totals.legJoins[0],
-			FeedbackFramesSent:      totals.legFBTX[0],
-			FeedbackFramesReceived:  totals.legFBRX[0],
-			AttemptCount:            connectionsMade,
-			RemoteFailureCount:      remoteSenderTotals.legFailures[0],
-			TopFlows:                []statusFlow{},
-		},
-		{
-			ID: 1, Tag: s.config.legTags[1], Type: s.config.legTypes[1], Role: "booster",
-			Current:                 legRates[1],
-			Cumulative:              statusTraffic{TXBytes: totals.legTX[1], RXBytes: totals.legRX[1]},
-			Frames:                  statusFrames{TX: totals.legTXF[1], RX: totals.legRXF[1]},
-			QueueBytesPerConnection: s.config.cfg.QueueBytes,
-			JoinCount:               totals.legJoins[1],
-			FeedbackFramesSent:      totals.legFBTX[1],
-			FeedbackFramesReceived:  totals.legFBRX[1],
-			AttemptCount:            leg1Attempts,
-			RemoteFailureCount:      remoteSenderTotals.legFailures[1],
-			TopFlows:                []statusFlow{},
-		},
-	}
-	for index := range legs {
-		if s.config.recovery != nil || legs[index].Tag == s.config.udpOutbound {
-			current, total := udpRate, udpTotals
-			legs[index].UDPSelected = legs[index].Tag == s.config.udpOutbound
-			if r := s.config.recovery; r != nil {
-				total = statusTraffic{TXBytes: s.udpLegCounters[index].txBytes.Load(), RXBytes: s.udpLegCounters[index].rxBytes.Load()}
-				current = statusRate{TXBytesPS: counterRate(total.TXBytes, s.previousUDPLegs[index].TXBytes, elapsed), RXBytesPS: counterRate(total.RXBytes, s.previousUDPLegs[index].RXBytes, elapsed)}
-				if firstSample {
-					current = statusRate{}
-				}
-				s.previousUDPLegs[index] = total
-				legs[index].UDPSelected = int(r.policy.udp.Load()) == index
+	var legs []statusLeg
+	for index := 0; index < maxLegs && (index < 2 || s.config.legTags[index] != ""); index++ {
+		id := uint8(index)
+		up, down := s.config.policy.Upload.mode(id), s.config.policy.Download.mode(id)
+		leg := statusLeg{
+			ID: index, Tag: s.config.legTags[index], Type: s.config.legTypes[index],
+			UploadMode: up.String(), DownloadMode: down.String(), OnDemand: up == legModeBackup && down == legModeBackup,
+			Current:                legRates[index],
+			Cumulative:             statusTraffic{TXBytes: totals.legTX[index], RXBytes: totals.legRX[index]},
+			CopyCumulative:         statusTraffic{TXBytes: localSenderTotals.legCopyTX[index], RXBytes: remoteSenderTotals.legCopyTX[index]},
+			Frames:                 statusFrames{TX: totals.legTXF[index], RX: totals.legRXF[index]},
+			JoinCount:              totals.legJoins[index],
+			FeedbackFramesSent:     totals.legFBTX[index],
+			FeedbackFramesReceived: totals.legFBRX[index],
+			DatagramRX:             totals.legDatagramRX[index],
+			DatagramUsed:           totals.legDatagramUsed[index],
+			RemoteFailureCount:     remoteSenderTotals.legFailures[index],
+		}
+		if s.config.attempts != nil {
+			leg.AttemptCount = s.config.attempts(index)
+		}
+		if r := s.config.recovery; r != nil {
+			total := statusTraffic{TXBytes: s.udpLegCounters[index].txBytes.Load(), RXBytes: s.udpLegCounters[index].rxBytes.Load()}
+			current := statusRate{TXBytesPS: counterRate(total.TXBytes, s.previousUDPLegs[index].TXBytes, elapsed), RXBytesPS: counterRate(total.RXBytes, s.previousUDPLegs[index].RXBytes, elapsed)}
+			if firstSample {
+				current = statusRate{}
 			}
-			legs[index].UDPCurrent = current
-			legs[index].UDPCumulative = total
-			legs[index].Current.TXBytesPS += current.TXBytesPS
-			legs[index].Current.RXBytesPS += current.RXBytesPS
-			legs[index].Cumulative.TXBytes += total.TXBytes
-			legs[index].Cumulative.RXBytes += total.RXBytes
+			s.previousUDPLegs[index] = total
+			state := r.policy.snapshot()
+			leg.UDPUp, leg.UDPDown = state.udpMask&(1<<index) != 0 && int(state.udp) == index, state.udpMask&(1<<index) != 0 && int(state.udpDown) == index
+			leg.UDPCurrent, leg.UDPCumulative = current, total
+			leg.UDPCopyTX = s.udpLegCounters[index].copyTX.Load()
+			leg.UDPQueueDrops = r.outDrops[index].Load()
+			leg.UDPReadDrops = r.readDrops[index].Load()
+			leg.UDPRXCopies = s.udpLegCounters[index].rxCopies.Load()
+			leg.UDPRXFirst = s.udpLegCounters[index].rxFirst.Load()
+			leg.Current.TXBytesPS += current.TXBytesPS
+			leg.Current.RXBytesPS += current.RXBytesPS
+			leg.Cumulative.TXBytes += total.TXBytes
+			leg.Cumulative.RXBytes += total.RXBytes
+			leg.CopyCumulative.TXBytes += leg.UDPCopyTX
+			leg.AttemptCount += r.attempts[index].Load()
 		}
-		if !legErrors[index].at.IsZero() {
-			legs[index].LastError = legErrors[index].message
-			legs[index].LastErrorSource = legErrors[index].source
-			legs[index].LastErrorAt = legErrors[index].at.Format(time.RFC3339Nano)
-			legs[index].LastErrorCategory = legErrors[index].category
-			legs[index].LastErrorStage = legErrors[index].stage
-			legs[index].LastErrorDestination = legErrors[index].destination
-			legs[index].LastErrorSessionID = legErrors[index].sessionID
-			legs[index].LastErrorAttempt = legErrors[index].attempt
-			legs[index].ErrorCount = legErrors[index].count
-			legs[index].LastErrorTransient = legErrors[index].transient
-			legs[index].LastErrorHarmless = legErrors[index].harmless
+		datagrams := s.legDatagram[index].load()
+		if !firstSample {
+			leg.Current.TXBytesPS += counterRate(datagrams.TXBytes, s.previousDatagramLegs[index].TXBytes, elapsed)
+			leg.Current.RXBytesPS += counterRate(datagrams.RXBytes, s.previousDatagramLegs[index].RXBytes, elapsed)
 		}
+		s.previousDatagramLegs[index] = datagrams
+		leg.Cumulative.TXBytes += datagrams.TXBytes
+		leg.Cumulative.RXBytes += datagrams.RXBytes
+		leg.WireCumulative = s.legWire[index].load()
+		if event := legErrors[index]; !event.at.IsZero() {
+			leg.LastError = event.message
+			leg.LastErrorSource = event.source
+			leg.LastErrorAt = event.at.Format(time.RFC3339Nano)
+			leg.LastErrorCategory = event.category
+			leg.LastErrorStage = event.stage
+			leg.LastErrorDestination = event.destination
+			leg.LastErrorSessionID = event.sessionID
+			leg.LastErrorAttempt = event.attempt
+			leg.ErrorCount = event.count
+			leg.LastErrorTransient = event.transient
+			leg.LastErrorHarmless = event.harmless
+		}
+		legs = append(legs, leg)
+	}
+	if r := s.config.recovery; r != nil {
+		logical.UDP = r.udpStatus(now)
 	}
 	var latestActivation time.Time
 	var latestRemote time.Time
-	var latestRemoteFailure [2]time.Time
-	// Activation is never undone, so a mode alone says what a session would
-	// do, not what it does: the node reports aggregating or saving leg0
-	// traffic only while leg1 carries data of such a session.
-	aggregatingNow, savingNow := false, false
+	var latestRemoteFailure [maxLegs]time.Time
+	failover := false
 	for _, item := range snapshots {
 		snapshot := item.snapshot
-		// A mode sample may predate a local path detach. Validate it against
-		// this session, not another flow's attached booster or nonzero speed.
-		uploadMode := attachedDataMode(snapshot.dataMode, snapshot.legPresent[1])
+		uploadMode := dataModeName(snapshot.dataMode)
 		remote := snapshot.peerSender
-		remoteFresh := remote.status.Sequence > 0 && now.Sub(remote.receivedAt) <= 3*time.Second
+		remoteFresh := remote.status.Sequence > 0 && now.Sub(remote.receivedAt) <= senderStatusFresh
 		downloadMode := "unknown"
 		if remoteFresh {
-			downloadMode = attachedDataMode(remote.status.DataMode, snapshot.legPresent[1])
+			downloadMode = dataModeName(remote.status.DataMode)
 		}
+		failover = failover || uploadMode == "failover" || downloadMode == "failover"
 		logical.UploadStates[uploadMode]++
 		logical.DownloadStates[downloadMode]++
 		logical.SendBufferBytes += snapshot.replayBytes
@@ -1037,21 +1224,21 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 		logical.ReorderBytes += snapshot.reorderBytes
 		logical.ReorderFrames += snapshot.reorderFrames
 		logical.ReorderPeakBytes = max(logical.ReorderPeakBytes, snapshot.reorderPeak)
-		logical.ReorderPeakFrames = max(logical.ReorderPeakFrames, snapshot.reorderFPeak)
+		logical.ReorderPeakPages = max(logical.ReorderPeakPages, snapshot.reorderFPeak)
 		if remote.status.Sequence > 0 {
 			logical.RemoteSender.Available = true
 			logical.RemoteSender.SendBufferBytes += int64(remote.status.SendBufferBytes)
 			logical.RemoteSender.UnsentLimitBytes = max(logical.RemoteSender.UnsentLimitBytes, remote.status.UnsentLimit)
 			logical.RemoteSender.HistoryLimitBytes = max(logical.RemoteSender.HistoryLimitBytes, remote.status.HistoryLimit)
 			s.peakReplayRemote = max(s.peakReplayRemote, int64(remote.status.ReplayPeakBytes))
-			if now.Sub(remote.receivedAt) > 3*time.Second {
+			if now.Sub(remote.receivedAt) > senderStatusFresh {
 				logical.RemoteSender.StaleConnections++
 			}
 			if remote.receivedAt.After(latestRemote) {
 				latestRemote = remote.receivedAt
 				remoteSend, remoteReceive := remote.status.SendBufferLimit, remote.status.ReceiveWindowLimit
-				parameters.Download.EffectiveSendBufferBytes = &remoteSend
-				parameters.Upload.EffectiveReceiveWindowBytes = &remoteReceive
+				parameters.DownloadSendBufferBytes = &remoteSend
+				parameters.UploadReceiveWindowBytes = &remoteReceive
 				logical.RemoteSender.UpdatedAt = remote.receivedAt.Format(time.RFC3339Nano)
 				logical.RemoteSender.MemoryPressure = remote.status.Flags&senderStatusFlagMemoryPressure != 0
 				logical.RemoteSender.MemoryUsedBytes = remote.status.MemoryUsed
@@ -1060,35 +1247,28 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 				logical.RemoteSender.MemoryBackpressureEvents = remote.status.MemoryBackpressureEvents
 			}
 		}
-		if item.rates[1].TXBytesPS > 0 {
-			item.session.leg1SentAt = now
-		}
-		if item.rates[1].RXBytesPS > 0 {
-			item.session.leg1ReceivedAt = now
-		}
-		uploadOnLeg1 := now.Sub(item.session.leg1SentAt) < statusLeg1Hold
-		downloadOnLeg1 := now.Sub(item.session.leg1ReceivedAt) < statusLeg1Hold
-		if uploadMode == "aggregate" {
-			logical.TXAggregatingConnections++
-			aggregatingNow = aggregatingNow || uploadOnLeg1
-		} else if uploadMode == "leg0" {
-			logical.PreferredOnlyConnections++
-		}
-		if downloadMode == "aggregate" {
-			logical.RXAggregatingConnections++
-			aggregatingNow = aggregatingNow || downloadOnLeg1
-		}
-		savingNow = savingNow || uploadMode == "leg1" && uploadOnLeg1 || downloadMode == "leg1" && downloadOnLeg1
-		remoteActive := remoteFresh && (remote.status.Flags&senderStatusFlagActive != 0 || remote.status.DataMode >= 2 && remote.status.DataMode <= 4)
-		if (snapshot.active || remoteActive) && !snapshot.legPresent[1] {
-			logical.BoosterDegraded++
-		}
-		if snapshot.activationAt.After(latestActivation) {
+		if snapshot.activationAt.After(latestActivation) && snapshot.activation.Reason != activationReasonAlways {
 			latestActivation = snapshot.activationAt
-			logical.LastActivation = activationStatus(snapshot.activation, snapshot.activationAt)
+			logical.LastBulk = activationStatus(snapshot.activation, snapshot.activationAt)
+		}
+		flow := statusFlow{
+			SessionID:     item.session.id[:8],
+			Destination:   item.session.destination,
+			StartedAt:     item.session.startedAt.Format(time.RFC3339Nano),
+			AgeSeconds:    int64(now.Sub(item.session.startedAt).Seconds()),
+			UploadState:   uploadMode,
+			DownloadState: downloadMode,
+			BulkExits:     snapshot.bulkExits,
+			Current:       item.logical,
+			Cumulative:    statusTraffic{TXBytes: snapshot.counters.logicalTX, RXBytes: snapshot.counters.logicalRX},
+			Legs:          item.rates,
+			LegsPresent:   snapshot.legPresent,
+			Send:          snapshot.send,
+			Receive:       snapshot.receive,
 		}
 		for legIndex := range legs {
 			leg := &legs[legIndex]
+			flow.BacklogBytes += snapshot.legBacklog[legIndex]
 			leg.BacklogBytes += snapshot.legBacklog[legIndex]
 			s.peakLegBacklog[legIndex] = max(s.peakLegBacklog[legIndex], snapshot.legPeak[legIndex])
 			leg.WritingBytes += snapshot.legWriting[legIndex]
@@ -1139,32 +1319,16 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 					leg.CarryingConnections++
 				}
 			}
-			if flowRate.TXBytesPS+flowRate.RXBytesPS == 0 {
-				continue
-			}
-			leg.TopFlows = append(leg.TopFlows, statusFlow{
-				SessionID:   item.session.id[:8],
-				Destination: item.session.destination,
-				StartedAt:   item.session.startedAt.Format(time.RFC3339Nano),
-				AgeSeconds:  int64(now.Sub(item.session.startedAt).Seconds()),
-				State:       "carrying",
-				Current:     flowRate,
-				Cumulative: statusTraffic{
-					TXBytes: snapshot.counters.legTX[legIndex],
-					RXBytes: snapshot.counters.legRX[legIndex],
-				},
-				BacklogBytes: snapshot.legBacklog[legIndex],
-			})
 		}
-		legs[1].AttemptCount += item.session.leg1Attempts.Load()
-		if !snapshot.legPresent[1] {
-			switch item.session.leg1Phase.Load() {
-			case leg1PhaseRetrying:
-				legs[1].RetryingConnections++
-			default:
-				legs[1].ConnectingConnections++
-			}
+		if flow.Current.TXBytesPS+flow.Current.RXBytesPS > 0 || flowLegRate(flow) > 0 {
+			logical.TopFlows = append(logical.TopFlows, flow)
 		}
+	}
+	sort.Slice(logical.TopFlows, func(left, right int) bool {
+		return flowLegRate(logical.TopFlows[left]) > flowLegRate(logical.TopFlows[right])
+	})
+	if len(logical.TopFlows) > statusTopFlowCount {
+		logical.TopFlows = logical.TopFlows[:statusTopFlowCount]
 	}
 	logical.RemoteSender.Stale = logical.RemoteSender.StaleConnections > 0
 	s.peakReplayLocal = max(s.peakReplayLocal, logical.LocalSender.SendBufferBytes)
@@ -1188,61 +1352,37 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			leg.RTTEWMAMS /= weight
 			leg.RTTJitterMS /= weight
 		}
-	}
-
-	for index := range legs {
-		leg := &legs[index]
-		leg.StandbyConnections = leg.Connections - leg.CarryingConnections
-		sort.Slice(leg.TopFlows, func(left, right int) bool {
-			leftRate := leg.TopFlows[left].Current.TXBytesPS + leg.TopFlows[left].Current.RXBytesPS
-			rightRate := leg.TopFlows[right].Current.TXBytesPS + leg.TopFlows[right].Current.RXBytesPS
-			return leftRate > rightRate
-		})
-		if len(leg.TopFlows) > statusTopFlowCount {
-			leg.TopFlows = leg.TopFlows[:statusTopFlowCount]
+		healthy := true
+		if r := s.config.recovery; r != nil {
+			healthy = r.policy.allows(uint8(index))
 		}
-		if leg.Current.TXBytesPS+leg.Current.RXBytesPS > 0 {
+		switch {
+		case !healthy:
+			leg.State = "unavailable"
+		case leg.Current.TXBytesPS+leg.Current.RXBytesPS > 0 || leg.CarryingConnections > 0:
 			leg.State = "carrying"
-		} else if len(snapshots) == 0 {
-			leg.State = "idle"
-		} else if leg.CarryingConnections > 0 {
-			leg.State = "carrying"
-		} else if leg.Connections > 0 {
+		case leg.Connections > 0:
 			leg.State = "standby"
-		} else if leg.RetryingConnections > 0 {
-			leg.State = "retrying"
-		} else {
-			leg.State = "connecting"
+		case leg.OnDemand && len(snapshots) > 0:
+			leg.State = "on_demand"
+		default:
+			leg.State = "idle"
 		}
 	}
-	if len(snapshots) == 0 && udpRate.TXBytesPS+udpRate.RXBytesPS > 0 {
-		logical.State = "preferred_only"
-	} else if len(snapshots) == 0 {
+	bulk := logical.UploadStates["bulk"] + logical.DownloadStates["bulk"]
+	switch {
+	case s.config.recovery != nil && s.config.recovery.policy.mask.Load() == 0:
+		logical.State = "unavailable"
+	case failover:
+		logical.State = "failover"
+	case len(snapshots) == 0 && udpRate.TXBytesPS+udpRate.RXBytesPS == 0:
 		logical.State = "idle"
-	} else if logical.BoosterDegraded > 0 {
-		logical.State = "booster_degraded"
-	} else if savingNow {
-		logical.State = "traffic_saving"
-	} else if logical.UploadStates["leg0_fallback"] > 0 || logical.DownloadStates["leg0_fallback"] > 0 {
-		logical.State = "leg0_fallback"
-	} else if aggregatingNow {
-		logical.State = "aggregating"
-	} else {
-		logical.State = "preferred_only"
-	}
-
-	if r := s.config.recovery; r != nil {
-		for index := range legs {
-			legs[index].AttemptCount = r.attempts[index].Load()
-		}
-		if r.policy.mask.Load() == 0 {
-			logical.State = "unavailable"
-		} else if !r.policy.allows(0) {
-			logical.State = "failover"
-		}
+	case bulk > 0:
+		logical.State = "bulk"
+	default:
+		logical.State = "small"
 	}
 	return statusDocument{
-		// Schema 4 reports client-owned directional policies and sender modes.
 		SchemaVersion:    statusSchemaVersion,
 		GeneratedAt:      now.Format(time.RFC3339Nano),
 		ProcessStartedAt: s.startedAt.Format(time.RFC3339Nano),
@@ -1251,12 +1391,17 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			Tag:         s.config.tag,
 			Type:        "multipath",
 			Aggregation: s.config.aggregation,
-			UDPOutbound: s.config.udpOutbound,
 			TCPFastOpen: s.config.tcpFastOpen,
-			Parameters:  parameters,
-			Memory:      memory,
-			Logical:     logical,
-			Legs:        legs,
+			ServerProtocol: func() int {
+				if s.config.serverProtocol == nil {
+					return 0
+				}
+				return s.config.serverProtocol()
+			}(),
+			Parameters: parameters,
+			Memory:     memory,
+			Logical:    logical,
+			Legs:       legs,
 		},
 	}
 }
@@ -1331,4 +1476,20 @@ func (s *outboundStatus) close() error {
 		return err
 	}
 	return nil
+}
+
+func datagramStatus(totals coreTrafficCounters) *statusDatagrams {
+	if totals.datagramTX == 0 && totals.datagramRX == 0 {
+		return nil
+	}
+	out := &statusDatagrams{
+		TXBytes: totals.datagramTX, RXBytes: totals.datagramRX, UsedBytes: totals.datagramUsed,
+		DataBytes: totals.datagramData, Repairs: totals.datagramRepairs, RepairBytes: totals.datagramRepairBytes, StreamBytes: totals.datagramStream,
+		ParityBytes: totals.datagramParity, ParityRXBytes: totals.datagramParityRX, DecodedBytes: totals.datagramDecoded,
+		Repaired: totals.datagramRepaired, RepairWaitMaxMS: durationMilliseconds(time.Duration(totals.datagramRepairMax)), Spurious: totals.datagramSpurious,
+	}
+	if totals.datagramRepaired > 0 {
+		out.RepairWaitMS = durationMilliseconds(time.Duration(totals.datagramRepairWait / totals.datagramRepaired))
+	}
+	return out
 }

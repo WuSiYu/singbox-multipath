@@ -199,6 +199,17 @@ func (r *Receiver) SetFIN(seq uint64) error {
 // data, including out-of-order data. Admission failures leave holes, not a false
 // acknowledgement; the sender still owns every byte beyond Ack().
 func (r *Receiver) Insert(seq uint64, data []byte) (int, error) {
+	return r.insert(seq, data, false)
+}
+
+// InsertOptional is Insert for an extra copy that another path also
+// delivers: pages the receive memory cannot admit are skipped without being
+// recorded as dropped and without pruning anything.
+func (r *Receiver) InsertOptional(seq uint64, data []byte) (int, error) {
+	return r.insert(seq, data, true)
+}
+
+func (r *Receiver) insert(seq uint64, data []byte, optional bool) (int, error) {
 	if len(data) == 0 || uint64(len(data)) > math.MaxUint64-seq {
 		return 0, ErrSequence
 	}
@@ -225,6 +236,11 @@ func (r *Receiver) Insert(seq uint64, data []byte) (int, error) {
 		if page == nil {
 			head := id < r.Next/PageSize+NearHeadPages
 			admitted := r.memory == nil || r.memory.Acquire(head)
+			if !admitted && optional {
+				seq += uint64(length)
+				data = data[length:]
+				continue
+			}
 			if !admitted && head {
 				// Linux's receive-pressure rule: discard the farthest data
 				// which have NOT been Data-ACKed, then admit the missing head.
@@ -354,11 +370,19 @@ func (r *Receiver) Advertise(target uint64) uint64 {
 	return r.Limit
 }
 
+// pruneTail evicts the farthest page to admit page keep. Pages near the
+// head are kept for a near-head page, but the page holding Next may evict
+// any later one: nothing advances without it, and a near-head page that
+// arrived first may hold the session's one prepaid head page.
 func (r *Receiver) pruneTail(keep uint64) bool {
+	floor := r.Next/PageSize + NearHeadPages
+	if keep == r.Next/PageSize {
+		floor = keep + 1
+	}
 	var last uint64
 	found := false
 	for id := range r.pages {
-		if id != keep && id >= r.Next/PageSize+NearHeadPages && (!found || id > last) {
+		if id != keep && id >= floor && (!found || id > last) {
 			last, found = id, true
 		}
 	}
@@ -393,6 +417,51 @@ func (r *Receiver) DroppedRanges(n int, limit uint64) []Range {
 		}
 		x.End = min(x.End, limit)
 		out = append(out, x)
+	}
+	return out
+}
+
+// ReceivedRanges returns up to n of the lowest byte ranges received above
+// Next, within span bytes of it: what a selective acknowledgement lists.
+func (r *Receiver) ReceivedRanges(n int, span uint64) []Range {
+	if n <= 0 || r.MaxSeen <= r.Next {
+		return nil
+	}
+	end := r.MaxSeen
+	if span < end-r.Next {
+		end = r.Next + span
+	}
+	var out []Range
+	for id := r.Next / PageSize; id*PageSize < end; id++ {
+		page := r.pages[id]
+		if page == nil {
+			continue
+		}
+		base := id * PageSize
+		stop := min(base+PageSize, end)
+		for seq := max(base, r.Next); seq < stop; {
+			offset := int(seq - base)
+			word := page.present[offset/64] >> (offset % 64)
+			if word&1 == 0 {
+				if word == 0 {
+					seq += uint64(64 - offset%64)
+				} else {
+					seq += uint64(bits.TrailingZeros64(word))
+				}
+				continue
+			}
+			// The bits shifted in from above are zero, so the run ends
+			// within this word.
+			runEnd := min(seq+uint64(bits.TrailingZeros64(^word)), stop)
+			if last := len(out) - 1; last >= 0 && out[last].End == seq {
+				out[last].End = runEnd
+			} else if len(out) == n {
+				return out
+			} else {
+				out = append(out, Range{seq, runEnd})
+			}
+			seq = runEnd
+		}
 	}
 	return out
 }

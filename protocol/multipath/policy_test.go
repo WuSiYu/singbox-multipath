@@ -13,13 +13,14 @@ import (
 
 func TestPolicyHelloRoundTrip(t *testing.T) {
 	p := sessionPolicy{
-		Upload:   directionPolicy{QueueFrames: 16, ActivationWindow: time.Second, SendBufferBytes: 1 << 20, ReceiveWindowBytes: 2 << 20},
-		Download: directionPolicy{AggregationEnabled: true, Leg0TrafficSaving: true, ActivationOnQueue: true, QueueFrames: 64, ThresholdBytesPS: 2500000, ActivationAfterBytes: 2 << 20, ActivationAfterBytesMinBytesPS: 125000, ActivationWindow: 500 * time.Millisecond, SendBufferBytes: 4 << 20, ReceiveWindowBytes: 8 << 20, PathStallTimeoutMin: 300 * time.Millisecond},
+		Upload:   directionPolicy{FullMask: 1, SmallMask: 2, QueueFrames: 16, SmallBytesPS: 3_000_000, SendBufferBytes: 1 << 20, ReceiveWindowBytes: 2 << 20},
+		Download: directionPolicy{FullMask: 3, BulkFallback: true, QueueFrames: 64, SmallBytesPS: 125000, SendBufferBytes: 4 << 20, ReceiveWindowBytes: 8 << 20, PathStallTimeoutMin: 300 * time.Millisecond},
 	}
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
-	expected := helloMessage{FrameSize: 16384, Destination: "example.com:443", Policy: p}
+	expected := helloMessage{FrameSize: 16384, Destination: "example.com:443", Policy: p, Recovery: true, Group: [16]byte{9},
+		RecoveryState: recoveryState{epoch: 7, mask: 5, udpMask: 4, udp: 2, udpDown: 0}}
 	done := make(chan error, 1)
 	go func() { done <- writeHello(a, expected) }()
 	actual, err := readHello(b)
@@ -34,17 +35,36 @@ func TestPolicyHelloRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPolicyLegModes(t *testing.T) {
+	p := directionPolicy{FullMask: 1, SmallMask: 2}
+	if p.mode(0) != legModeAll || p.mode(1) != legModeSmall || p.mode(2) != legModeBackup || p.activeMask() != 3 {
+		t.Fatalf("modes %v %v %v", p.mode(0), p.mode(1), p.mode(2))
+	}
+	if (directionPolicy{}).mode(2) != legModeAll || (directionPolicy{}).activeMask() != 7 {
+		t.Fatal("zero masks must mean every leg carries all flows")
+	}
+	for _, bad := range []directionPolicy{{SmallMask: 1}, {FullMask: 1, SmallMask: 1}, {FullMask: 8}} {
+		if err := bad.validate(32 << 10); err == nil {
+			t.Fatalf("invalid modes accepted: %+v", bad)
+		}
+	}
+	cfg, err := configForPolicy(newMemoryBudget(64<<20, false), 32<<10, directionPolicy{FullMask: 4, SmallMask: 1, SmallBytesPS: 1000, BulkFallback: true}, directionPolicy{FullMask: 2})
+	if err != nil || cfg.FullMask != 4 || cfg.SmallMask != 1 || cfg.PeerMask != 2 || cfg.SmallRate != 1000 || !cfg.BulkFallback {
+		t.Fatalf("config: %v %+v", err, cfg)
+	}
+}
+
 func TestPolicyDigestMismatchRejected(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
 	message := helloMessage{FrameSize: 65536, Destination: "example.com:443"}
-	message.Policy.Download.Leg0TrafficSaving = true
+	message.Policy.Download.BulkFallback = true
 	done := make(chan error, 1)
 	go func() {
 		got, err := readHello(b)
 		if err == nil {
-			got.Policy.Download.Leg0TrafficSaving = false
+			got.Policy.Download.BulkFallback = false
 			err = writeHelloResponse(b, helloResponse{Status: helloStatusOK, FrameSize: got.FrameSize, PolicyDigest: got.Policy.digest()})
 		}
 		done <- err
@@ -61,8 +81,8 @@ func TestPolicyDigestMismatchRejected(t *testing.T) {
 func TestJoinCannotChangeDirectionPolicy(t *testing.T) {
 	original := helloMessage{Session: [16]byte{1}, LegID: 1, FrameSize: 65536, Destination: "example.com:443"}
 	for _, change := range []func(*sessionPolicy){
-		func(p *sessionPolicy) { p.Upload.AggregationEnabled = true },
-		func(p *sessionPolicy) { p.Download.Leg0TrafficSaving = true },
+		func(p *sessionPolicy) { p.Upload.SmallMask = 2; p.Upload.FullMask = 1 },
+		func(p *sessionPolicy) { p.Download.BulkFallback = true },
 		func(p *sessionPolicy) { p.Upload.ReceiveWindowBytes = 1 << 20 },
 		func(p *sessionPolicy) { p.Download.QueueFrames = 64 },
 	} {

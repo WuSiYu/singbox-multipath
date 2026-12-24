@@ -34,7 +34,12 @@ type Path struct {
 	RTTVar        time.Duration
 	MinimumRTT    time.Duration
 	minimumAt     time.Time     // when MinimumRTT was last confirmed
+	minimumBound  bool          // MinimumRTT came from a capped sample: only a bound
+	stallSampleAt time.Time     // when the latest sample was capped (a stall)
 	recentRTT     time.Duration // fast-moving average of the latest samples
+	recentMin     time.Duration // smallest sample since recentMinAt
+	recentMinPrev time.Duration // smallest sample of the window before; zero after a gap
+	recentMinAt   time.Time     // start of the current recent-minimum window
 	LastProgress  time.Time
 	Stale         bool
 	ReleaseFlight func(prepaid bool)
@@ -142,20 +147,46 @@ func (p *Path) Feedback(receipt Receipt, now time.Time) error {
 	}
 	if !sent.IsZero() && now.After(sent) {
 		rtt := now.Sub(sent)
+		p.noteRecentMinimum(rtt, now)
+		// A sample beyond twice the timeout comes from a stall: frames that
+		// waited out an outage are acknowledged only after it. The timeout
+		// estimate and the minimum take at most twice the timeout from it,
+		// as TCP's backoff doubles, and none from frames sent before such a
+		// sample, which waited out the same stall (as Karn's algorithm takes
+		// none from retransmitted segments): an outage acknowledged by many
+		// receipts leaves no timeout of seconds behind it, while a round
+		// trip that did grow is learned within a few round trips. The first
+		// sample, which sets the timeout to three times itself, is bounded
+		// so that it at most doubles the initial timeout: a leg whose flows
+		// went as datagrams has no sample before an outage, and its first is
+		// then the outage. A minimum taken from a capped sample is only a
+		// bound, which the next sample replaces.
 		if p.SRTT == 0 {
-			p.SRTT, p.RTTVar, p.MinimumRTT, p.minimumAt, p.recentRTT = rtt, rtt/2, rtt, now, rtt
+			timed := min(rtt, 2*p.RTO(0)/3)
+			p.SRTT, p.RTTVar, p.MinimumRTT, p.minimumAt, p.recentRTT = timed, timed/2, timed, now, rtt
+			p.minimumBound = timed < rtt
+			if p.minimumBound {
+				p.stallSampleAt = now
+			}
 		} else {
 			p.recentRTT = (p.recentRTT + rtt) / 2
-			delta := rtt - p.SRTT
-			if delta < 0 {
-				delta = -delta
-			}
-			p.RTTVar = (3*p.RTTVar + delta) / 4
-			p.SRTT = (7*p.SRTT + rtt) / 8
-			// A minimum not seen again within the window expires, as in BBR:
-			// a path whose propagation delay grew must not keep its old one.
-			if rtt <= p.MinimumRTT || now.Sub(p.minimumAt) >= MinimumRTTWindow {
-				p.MinimumRTT, p.minimumAt = rtt, now
+			if !sent.Before(p.stallSampleAt) {
+				timed := min(rtt, 2*p.RTO(0))
+				if timed < rtt {
+					p.stallSampleAt = now
+				}
+				delta := timed - p.SRTT
+				if delta < 0 {
+					delta = -delta
+				}
+				p.RTTVar = (3*p.RTTVar + delta) / 4
+				p.SRTT = (7*p.SRTT + timed) / 8
+				// A minimum not seen again within the window expires, as in
+				// BBR: a path whose propagation delay grew must not keep its
+				// old one.
+				if timed <= p.MinimumRTT || p.minimumBound || now.Sub(p.minimumAt) >= MinimumRTTWindow {
+					p.MinimumRTT, p.minimumAt, p.minimumBound = timed, now, timed < rtt
+				}
 			}
 		}
 	}
@@ -184,12 +215,18 @@ func (p *Path) Close() {
 	p.head = 0
 }
 
+// RTO is how long data may go without progress on this path. A configured
+// floor replaces the default 200 ms floor, so path_stall_timeout_min values
+// below 200 ms take effect.
 func (p *Path) RTO(floor time.Duration) time.Duration {
 	rto := time.Second
 	if p.SRTT > 0 {
 		rto = p.SRTT + 4*p.RTTVar
 	}
-	return max(200*time.Millisecond, floor, rto)
+	if floor <= 0 {
+		floor = 200 * time.Millisecond
+	}
+	return max(floor, rto)
 }
 
 func (p *Path) Stalled(now time.Time, floor time.Duration) bool {
@@ -241,12 +278,47 @@ const initialWindowBytes = 12 << 10
 // MinimumRTTWindow is how long a minimum RTT sample stays valid.
 const MinimumRTTWindow = 10 * time.Second
 
+// RecentMinimumWindow is the span of each of the two windows behind
+// RecentMinimum.
+const RecentMinimumWindow = 500 * time.Millisecond
+
+func (p *Path) noteRecentMinimum(rtt time.Duration, now time.Time) {
+	if !p.recentMinAt.IsZero() && now.Sub(p.recentMinAt) < RecentMinimumWindow {
+		p.recentMin = min(p.recentMin, rtt)
+		return
+	}
+	p.recentMinPrev = 0
+	if !p.recentMinAt.IsZero() && now.Sub(p.recentMinAt) < 2*RecentMinimumWindow {
+		p.recentMinPrev = p.recentMin
+	}
+	p.recentMin, p.recentMinAt = rtt, now
+}
+
+// RecentMinimum is the smallest delivery RTT of about the last one to two
+// windows, or zero without a recent sample. Loss recovery inside the child
+// inflates some samples, and SRTT with them, while others still arrive at
+// the propagation delay; a standing queue raises every sample. Only the
+// latter lifts the recent minimum.
+func (p *Path) RecentMinimum(now time.Time) time.Duration {
+	if p.recentMinAt.IsZero() || now.Sub(p.recentMinAt) >= 2*RecentMinimumWindow {
+		return 0
+	}
+	if p.recentMinPrev > 0 {
+		return min(p.recentMin, p.recentMinPrev)
+	}
+	return p.recentMin
+}
+
 // observedDelay is the send-to-arrival latency recent frames actually saw:
 // their send-to-receipt time less the receipt's return trip. Delivery-rate
 // samples come from bursts and miss what a window-limited or lossy child does
 // to queued data (whole extra round trips); this does not. It follows the
 // latest samples rather than SRTT, so a path that recovers from an outage is
 // not judged by the frames that sat out the outage.
+// ObservedDelay is observedDelay for the scheduler: seconds, zero without
+// samples.
+func (p *Path) ObservedDelay() float64 { return p.observedDelay() }
+
 func (p *Path) observedDelay() float64 {
 	if p.recentRTT == 0 {
 		return 0

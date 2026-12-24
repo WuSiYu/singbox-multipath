@@ -632,3 +632,86 @@ func TestDroppedRangeSplitsStayBounded(t *testing.T) {
 		t.Fatalf("lowest gap not kept: %+v", ranges[0])
 	}
 }
+
+// Loss recovery inflates some delivery samples and SRTT with them; the
+// recent minimum stays at the propagation delay until every sample of a
+// window is high, and expires without samples.
+func TestPathRecentMinimum(t *testing.T) {
+	p := Path{Generation: 1}
+	now := time.Unix(1000, 0)
+	var next uint64
+	sample := func(at time.Time, rtt time.Duration) {
+		t.Helper()
+		if _, err := p.Submitted(1000, at.Add(-rtt)); err != nil {
+			t.Fatal(err)
+		}
+		next += 1000
+		if err := p.Feedback(Receipt{Generation: 1, Next: next, ReceivedAt: uint64(at.UnixMicro())}, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p.RecentMinimum(now) != 0 {
+		t.Fatal("recent minimum without samples")
+	}
+	// Lossy: most samples at 60 ms, every third one waited a retransmission.
+	at := now
+	for i := range 30 {
+		rtt := 60 * time.Millisecond
+		if i%3 != 0 {
+			rtt = 200 * time.Millisecond
+		}
+		sample(at, rtt)
+		at = at.Add(50 * time.Millisecond)
+	}
+	if p.SRTT < 120*time.Millisecond {
+		t.Fatalf("test needs an inflated SRTT, got %v", p.SRTT)
+	}
+	if got := p.RecentMinimum(at); got != 60*time.Millisecond {
+		t.Fatalf("lossy path recent minimum %v", got)
+	}
+	// Queued: every sample is high for more than two windows.
+	for range 30 {
+		sample(at, 200*time.Millisecond)
+		at = at.Add(50 * time.Millisecond)
+	}
+	if got := p.RecentMinimum(at); got != 200*time.Millisecond {
+		t.Fatalf("queued path recent minimum %v", got)
+	}
+	if p.MinimumRTT != 60*time.Millisecond {
+		t.Fatalf("minimum lost: %v", p.MinimumRTT)
+	}
+	if p.RecentMinimum(at.Add(2*RecentMinimumWindow)) != 0 {
+		t.Fatal("recent minimum did not expire")
+	}
+}
+
+func TestReceivedRanges(t *testing.T) {
+	r := NewReceiver(1<<20, nil)
+	for _, piece := range []Range{{0, 100}, {200, 300}, {300, 350}, {PageSize - 10, PageSize + 10}, {3 * PageSize, 3*PageSize + 64}, {3*PageSize + 65, 3*PageSize + 70}} {
+		if _, err := r.Insert(piece.Start, make([]byte, piece.End-piece.Start)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := r.ReceivedRanges(8, 1<<20)
+	want := []Range{{200, 350}, {PageSize - 10, PageSize + 10}, {3 * PageSize, 3*PageSize + 64}, {3*PageSize + 65, 3*PageSize + 70}}
+	if len(got) != len(want) {
+		t.Fatalf("got %v", got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	if got := r.ReceivedRanges(2, 1<<20); len(got) != 2 || got[1] != want[1] {
+		t.Fatalf("limited to two: %v", got)
+	}
+	if got := r.ReceivedRanges(8, 250); len(got) != 1 || got[0] != (Range{200, 350}) {
+		t.Fatalf("within 250 bytes of %d: %v", r.Next, got)
+	}
+	if _, err := r.Insert(100, make([]byte, 100)); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.ReceivedRanges(8, 1<<20); r.Next != 350 || len(got) != 3 || got[0] != want[1] {
+		t.Fatalf("after the hole filled, next %d: %v", r.Next, got)
+	}
+}

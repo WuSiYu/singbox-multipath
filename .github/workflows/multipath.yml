@@ -1,0 +1,72 @@
+name: Multipath
+
+on:
+  push:
+    paths:
+      - 'protocol/multipath/**'
+      - 'option/multipath*.go'
+      - 'test/multipath*'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/multipath.yml'
+  pull_request:
+    paths:
+      - 'protocol/multipath/**'
+      - 'option/multipath*.go'
+      - 'test/multipath*'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/multipath.yml'
+  workflow_dispatch:
+    inputs:
+      chaos_seeds:
+        description: 'Randomised fault-injection sessions to run'
+        default: '500'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Linux (race, chaos, integration)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.26.10
+      - name: Unit tests with the race detector
+        run: go test -race -count=1 -tags with_quic ./protocol/multipath/... ./option/
+      - name: Randomised fault-injection sessions
+        env:
+          MP_CHAOS_SEEDS: ${{ inputs.chaos_seeds || '500' }}
+        run: go test -count=1 -tags with_quic -timeout 30m -run TestChaosSessions ./protocol/multipath/
+      - name: Several sessions on one node
+        env:
+          MP_CHAOS_SEEDS: '100'
+        run: go test -count=1 -tags with_quic -timeout 30m -run TestChaosSharedNode ./protocol/multipath/
+      - name: Fuzz seed corpora
+        run: go test -count=1 -tags with_quic -run '^Fuzz' ./protocol/multipath/
+      - name: Integration tests
+        working-directory: test
+        run: go test -count=1 -tags with_quic -timeout 30m -run Multipath .
+
+  windows:
+    name: Windows (build, unit tests)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 1.26.10
+      - name: Build
+        shell: bash
+        run: go build -tags "$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)" ./cmd/sing-box
+      - name: Unit tests
+        shell: bash
+        run: go test -count=1 -tags with_quic -short ./protocol/multipath/... ./option/

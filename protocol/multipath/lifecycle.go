@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"os"
 	"sync/atomic"
 	"time"
 
@@ -150,6 +151,16 @@ func (c *mpCore) peerSessionClosed(err error) {
 	c.terminateWithReceiveDrain(err, 0, errors.Is(err, io.EOF) && c.receiveComplete())
 }
 
+// peerSessionGone ends a session the peer no longer has although neither
+// its session close nor a reset arrived (lost with the legs): as after a
+// session close, a receive half already complete stays readable to the
+// application. A rejoin the server refuses as unknown and the client's
+// report that it dropped the session lead here.
+func (c *mpCore) peerSessionGone(err error, terminalFrameType byte) {
+	c.noteCloseSource(closeSourcePeerUnknown)
+	c.terminateWithReceiveDrain(err, terminalFrameType, c.receiveComplete())
+}
+
 func (c *mpCore) terminate(err error, terminalFrameType byte) {
 	c.terminateWithReceiveDrain(err, terminalFrameType, false)
 }
@@ -225,7 +236,7 @@ func closeLegsAfterDrain(legs []*mpLeg, err error) {
 }
 
 func (c *mpCore) reserveLeg(id uint8) error {
-	if id > 1 {
+	if id >= maxLegs {
 		return errors.New("invalid multipath leg id")
 	}
 	c.legsMu.Lock()
@@ -237,20 +248,47 @@ func (c *mpCore) reserveLeg(id uint8) error {
 		select {
 		case <-previous.readerDone:
 		default:
-			return errors.New("previous multipath reader is draining")
+			return errReaderDraining
 		}
 		select {
 		case <-previous.writerDone:
 		default:
-			return errors.New("previous multipath writer is draining")
+			return errWriterDraining
 		}
 		delete(c.retiring, id)
 	}
 	if c.legs[id] != nil || c.reserved[id] {
-		return errors.New("duplicate multipath leg")
+		return errDuplicateLeg
 	}
 	c.reserved[id] = true
 	return nil
+}
+
+var (
+	errReaderDraining = errors.New("previous multipath reader is draining")
+	errWriterDraining = errors.New("previous multipath writer is draining")
+)
+
+// legSlotWait is how long a leg joining waits for its slot to free: the leg
+// in it may be closing just then, as when the shared health check allows
+// again the leg it excluded (pumpLoop closes it, and the client dials it
+// again at once; the server may learn the verdict from that very hello),
+// and its reader and writer have yet to finish.
+const legSlotWait = 100 * time.Millisecond
+
+// awaitLegSlot retries reserving slot id after err, while a leg holds it or
+// a closed one still drains, for up to legSlotWait.
+func (c *mpCore) awaitLegSlot(id uint8, err error) error {
+	deadline := time.Now().Add(legSlotWait)
+	for (errors.Is(err, errDuplicateLeg) || errors.Is(err, errReaderDraining) || errors.Is(err, errWriterDraining)) && time.Now().Before(deadline) {
+		select {
+		case <-c.done:
+			return errCoreClosed
+		case <-time.After(5 * time.Millisecond):
+		}
+		err = c.reserveLeg(id)
+	}
+	return err
 }
 
 func (c *mpCore) cancelLegReservation(id uint8) {
@@ -273,14 +311,23 @@ func (c *mpCore) getLeg(id uint8) *mpLeg {
 	return leg
 }
 
+// otherLeg is any attached leg but id.
+func (c *mpCore) otherLeg(id uint8) *mpLeg {
+	for _, leg := range c.availableLegs() {
+		if leg.id != id {
+			return leg
+		}
+	}
+	return nil
+}
+
 func (c *mpCore) availableLegs() []*mpLeg {
 	c.legsMu.RLock()
-	legs := make([]*mpLeg, 0, 2)
-	if leg := c.legs[0]; leg != nil {
-		legs = append(legs, leg)
-	}
-	if leg := c.legs[1]; leg != nil {
-		legs = append(legs, leg)
+	legs := make([]*mpLeg, 0, maxLegs)
+	for id := uint8(0); id < maxLegs; id++ {
+		if leg := c.legs[id]; leg != nil {
+			legs = append(legs, leg)
+		}
 	}
 	c.legsMu.RUnlock()
 	return legs
@@ -290,7 +337,7 @@ func (c *mpCore) writeControlFrame(leg *mpLeg, frame wireFrame) error {
 	if frame.typ == frameTypePing {
 		c.markProbeSent(leg.id, frame.seq, time.Now())
 	}
-	leg.transportWriteStarted.Store(time.Now().UnixNano())
+	leg.transportWriteStarted.Store(monoNanos(time.Now()))
 	err := writeWireFrame(leg.conn, frame)
 	leg.transportWriteStarted.Store(0)
 	if err != nil && frame.typ == frameTypePing {
@@ -304,15 +351,14 @@ func (c *mpCore) writeControlFrame(leg *mpLeg, frame wireFrame) error {
 
 func (c *mpCore) finishLegShutdown(leg *mpLeg, request legShutdownRequest) {
 	if request.status != nil {
-		_ = writeWireFrame(leg.conn, wireFrame{typ: frameTypeSenderStatus, status: *request.status})
+		_ = writeWireFrame(leg.conn, wireFrame{typ: frameTypeSenderStatus, status: request.status})
 	}
 	if request.frameType != 0 && writeWireFrame(leg.conn, wireFrame{typ: request.frameType, closeReason: c.wireCloseReason()}) == nil {
 		// Closing a transport with unread data resets it (TCP RST, QUIC
 		// STOP_SENDING), and the peer's next write failure can discard the
 		// terminal frame unread. Half-close instead, and let the reader drain
 		// until the peer closes too, or briefly.
-		writer, _ := N.UnwrapCountWriter(leg.conn, nil)
-		if closer, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok && closer.CloseWrite() == nil {
+		if closeWrite(leg.conn) == nil {
 			timer := time.NewTimer(sessionCloseDrainTimeout)
 			select {
 			case <-leg.readerDone:
@@ -330,4 +376,67 @@ func updateAtomicPeak(peak *atomic.Int64, value int64) {
 			return
 		}
 	}
+}
+
+var (
+	errDuplicateLeg = errors.New("duplicate multipath leg")
+	errLegReplaced  = errors.New("multipath leg replaced by a new join after a network change")
+)
+
+// legVerifyMinimum is the least time an attached leg gets to prove itself
+// alive when a join arrives for its slot; slow paths get four probe round
+// trips.
+var legVerifyMinimum = 2 * time.Second
+
+// retireIfSilent handles a join for a slot whose leg is still attached. The
+// client joins a slot only after losing its leg there, so the attached leg
+// is usually stale: after a network change the child server may not notice
+// the old connection for minutes (a QUIC idle timeout, a TCP keepalive).
+// But a hello can also arrive late, after the client gave up on that attempt
+// and joined with another one, and then the attached leg is the healthy one.
+// The leg is pinged and retired only if no frame arrives on it in time; the
+// joining client, refused for now, retries meanwhile.
+func (c *mpCore) retireIfSilent(leg *mpLeg) {
+	if !leg.verifying.CompareAndSwap(false, true) {
+		return
+	}
+	defer leg.verifying.Store(false)
+	start := monoNanos(time.Now())
+	leg.tryQueueControl(wireFrame{typ: frameTypePing}) // probe 0: answered, not measured
+	timeout := legVerifyMinimum
+	c.probeMu.Lock()
+	timeout = max(timeout, 4*c.probeRTT[leg.id].EWMA)
+	c.probeMu.Unlock()
+	check := time.NewTicker(50 * time.Millisecond)
+	defer check.Stop()
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-leg.done:
+			return
+		case <-c.done:
+			return
+		case <-check.C:
+			if leg.readAt.Load() > start {
+				return
+			}
+		case <-deadline.C:
+			if leg.readAt.Load() > start || c.getLeg(leg.id) != leg {
+				return
+			}
+			c.legFailed(leg, legFailureReplay, errLegReplaced)
+			return
+		}
+	}
+}
+
+// closeWrite half-closes conn's sending direction, through the wrappers
+// that leave writes replaceable and those that implement CloseWrite.
+func closeWrite(conn net.Conn) error {
+	writer, _ := N.UnwrapCountWriter(conn, nil)
+	if closer, ok := N.UnwrapWriter(writer).(N.WriteCloser); ok {
+		return closer.CloseWrite()
+	}
+	return os.ErrInvalid
 }

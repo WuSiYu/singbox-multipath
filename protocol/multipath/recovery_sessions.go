@@ -77,8 +77,18 @@ func (r *recoveryClient) registerTCP(id [16]byte) error {
 	if !r.o.cfg.Memory.reservePage(128, true) {
 		return errMemoryLimit
 	}
-	r.tcpSessions[id] = struct{}{}
+	r.tcpSessions[id] = nil
 	return nil
+}
+
+// attachTCP records the core of a registered session, which datagram
+// copies of its data and feedback are delivered to.
+func (r *recoveryClient) attachTCP(id [16]byte, core *mpCore) {
+	r.mu.Lock()
+	if _, exists := r.tcpSessions[id]; exists {
+		r.tcpSessions[id] = core
+	}
+	r.mu.Unlock()
 }
 
 func (r *recoveryClient) unregisterTCP(id [16]byte) {
@@ -128,8 +138,7 @@ func (g *recoveryServerGroup) releaseAbsentSessions(queries recoverySessionQueri
 		if session != nil && session.group == g {
 			// Ownership has ended even if a terminal frame could not cross a
 			// failed data path. No application or transport timeout is guessed.
-			session.core.noteCloseSource(closeSourcePeerUnknown)
-			session.core.terminate(net.ErrClosed, frameTypeSessionClose)
+			session.core.peerSessionGone(net.ErrClosed, frameTypeSessionClose)
 		}
 	}
 }

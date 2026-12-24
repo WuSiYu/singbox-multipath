@@ -114,7 +114,6 @@ func testTFOCombination(t *testing.T, multipathTFO, childTFO bool) {
 	messageResult := make(chan helloMessage, 1)
 	serverResult := make(chan error, 1)
 	cfg := testCoreConfig()
-	cfg.ActivationAfterBytes = 1 << 20
 	serverCore, serverApp := newCore(context.Background(), cfg)
 	t.Cleanup(func() {
 		serverApp.Close()

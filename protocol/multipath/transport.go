@@ -87,8 +87,8 @@ func (c *mpCore) legWriteLoop(leg *mpLeg) {
 			length := int64(len(frame.data))
 			leg.queuedBytes.Add(-length)
 			leg.writingBytes.Store(length)
-			leg.writeStarted.Store(time.Now().UnixNano())
-			leg.transportWriteStarted.Store(time.Now().UnixNano())
+			leg.writeStarted.Store(monoNanos(time.Now()))
+			leg.transportWriteStarted.Store(monoNanos(time.Now()))
 			err := writeWireFrame(leg.conn, frame)
 			leg.transportWriteStarted.Store(0)
 			leg.writeStarted.Store(0)
@@ -130,9 +130,18 @@ func (c *mpCore) legReadLoop(leg *mpLeg) {
 	for {
 		var mappingErr error
 		frame, err := readFrameData(leg.conn, scratch, func(piece wireFrame) error { mappingErr = c.receiveMapping(leg, piece); return mappingErr })
+		if err == nil {
+			leg.readAt.Store(monoNanos(time.Now()))
+		}
 		if err != nil {
 			if !c.isDone() {
-				if mappingErr != nil && leg.id == 0 {
+				if errors.Is(mappingErr, errCoreClosed) {
+					// The leg was retired (a failure, a replacement) while
+					// the rest of a frame was still arriving on it. That is
+					// no protocol error: the session goes on without it.
+					return
+				}
+				if mappingErr != nil && c.lastReadyLeg(leg) {
 					c.protocolFail(err)
 				} else {
 					c.legFailed(leg, legFailureReadData, err)
@@ -152,7 +161,9 @@ func (c *mpCore) legReadLoop(leg *mpLeg) {
 		case frameTypePong:
 			c.handlePong(leg.id, frame.seq, time.Now())
 		case frameTypeSenderStatus:
-			c.handlePeerSenderStatus(frame.status, time.Now())
+			if frame.status != nil {
+				c.handlePeerSenderStatus(*frame.status, time.Now())
+			}
 		case frameTypeReset:
 			c.peerSessionClosed(errors.New("multipath peer reset"))
 			return
@@ -166,12 +177,16 @@ func (c *mpCore) legReadLoop(leg *mpLeg) {
 			err = c.receiveMapping(leg, frame)
 		}
 		if err != nil {
-			// A malformed or failed secondary is isolated. Its unacknowledged
-			// logical bytes remain in the sender's connection queue.
-			if leg.id == 1 {
-				c.legFailed(leg, legFailureReadData, err)
-			} else {
+			if errors.Is(err, errCoreClosed) && !c.isDone() {
+				return // retired meanwhile, as above
+			}
+			// A malformed or failed leg is isolated while another leg is
+			// ready: its unacknowledged logical bytes remain in the sender's
+			// connection queue. The last leg ends the session.
+			if c.lastReadyLeg(leg) {
 				c.protocolFail(err)
+			} else {
+				c.legFailed(leg, legFailureReadData, err)
 			}
 			return
 		}
@@ -196,9 +211,12 @@ func (c *mpCore) receiveMapping(leg *mpLeg, frame wireFrame) error {
 		}
 		_, err = c.rx.Insert(frame.seq, frame.data)
 		if err == nil {
+			now := time.Now()
+			c.noteArrivalLocked(leg.id, frame.seq+uint64(len(frame.data)), now)
+			c.noteHoleLocked(now)
 			leg.received.Generation = frame.generation
 			leg.received.Next += uint64(len(frame.data))
-			leg.received.ReceivedAt = uint64(max(1, time.Since(c.startedAt).Microseconds()))
+			leg.received.ReceivedAt = uint64(max(1, now.Sub(c.startedAt).Microseconds()))
 			if leg.received.FirstNext == 0 {
 				leg.received.FirstNext = leg.received.Next
 				leg.received.FirstReceivedAt = leg.received.ReceivedAt
@@ -237,16 +255,12 @@ func (c *mpCore) legFailed(leg *mpLeg, stage legFailureStage, err error) {
 	c.stateMu.Lock()
 	leg.path.Close()
 	c.repairScan = true
+	// The peer's path receipts may have gone only on this leg: the
+	// remaining legs carry the current feedback at once.
+	c.feedbackDirty = true
 	c.stateMu.Unlock()
 	leg.close(err)
 	c.cancelLegProbe(leg.id)
-	if leg.peerTerminal.Load() {
-		// The secondary's terminal copy may arrive before the primary's FIN
-		// and terminal event. It retires this path without pretending that the
-		// ordered logical shutdown has arrived, and without pointless retries.
-		wakeFlow(c.pumpWake)
-		return
-	}
 	eventErr := c.sourcedLegError(err)
 	if !isEndpointLegError(eventErr) {
 		c.legFailureMu.Lock()
@@ -264,4 +278,14 @@ func (c *mpCore) legFailed(leg *mpLeg, stage legFailureStage, err error) {
 	// No single leg is essential: the session continues on the other leg
 	// and the client redials this one (see maintainLeg).
 	wakeFlow(c.pumpWake)
+}
+
+// lastReadyLeg reports whether no leg other than leg is ready.
+func (c *mpCore) lastReadyLeg(leg *mpLeg) bool {
+	for _, other := range c.availableLegs() {
+		if other != leg && other.ready.Load() {
+			return false
+		}
+	}
+	return true
 }

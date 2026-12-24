@@ -25,6 +25,9 @@ func newCoreWithError(parent context.Context, cfg coreConfig) (*mpCore, net.Conn
 	if cfg.QueueFrames <= 0 {
 		cfg.QueueFrames = 256
 	}
+	if cfg.DatagramState == nil {
+		cfg.DatagramState = &datagramLegState{}
+	}
 	if cfg.QueueBytes <= 0 {
 		cfg.QueueBytes = int64(cfg.FrameSize) * int64(cfg.QueueFrames)
 	}
@@ -59,10 +62,15 @@ func newCoreWithError(parent context.Context, cfg coreConfig) (*mpCore, net.Conn
 	c := &mpCore{
 		cfg: cfg, ctx: ctx, cancel: cancel,
 		legs: make(map[uint8]*mpLeg), reserved: make(map[uint8]bool), retiring: make(map[uint8]*mpLeg),
-		done: make(chan struct{}), released: make(chan struct{}), activeCh: make(chan struct{}),
+		done: make(chan struct{}), released: make(chan struct{}),
 		memory: budget, sessionBytes: reservation, txReserve: make(chan []byte, 1),
 		pumpWake: make(chan struct{}, 1), txWake: make(chan struct{}, 1), drained: make(chan struct{}),
 		startedAt: time.Now(),
+	}
+	if cfg.SmallRate == 0 {
+		// Without a small flow rate every flow is bulk from its first byte.
+		c.active.Store(true)
+		c.activation, c.activationAt = activationInfo{Reason: activationReasonAlways}, c.startedAt
 	}
 	app := newLogicalConn(c)
 	c.appConn = app
@@ -125,8 +133,24 @@ func (c *mpCore) releaseAfterShutdown(legs []*mpLeg, err error) {
 	<-c.drained
 	c.appConn.terminate(false)
 	c.stateMu.Lock()
+	// Datagram losses still held back count now: the session's short
+	// flows are what the shared loss estimates learn from.
+	now := time.Now()
+	for leg := range c.dgLate {
+		if len(c.dgLate[leg]) > 0 {
+			c.countLossLocked(leg, now, true)
+		}
+	}
 	for _, leg := range legs {
 		leg.path.Close()
+		// The pump may have handed a leg a frame after its writer
+		// emptied the queue and exited, before done was closed.
+		select {
+		case frame := <-leg.send:
+			leg.queuedBytes.Add(-int64(len(frame.data)))
+			frame.buffer.Release()
+		default:
+		}
 	}
 	c.tx.Close()
 	c.rx.Close()
@@ -155,6 +179,7 @@ func (c *mpCore) commitLeg(id uint8, conn net.Conn, onClose func(error)) (*mpLeg
 }
 
 func (c *mpCore) commitLegWithReadPreamble(id uint8, conn net.Conn, onClose func(error), preamble func(net.Conn) error) (*mpLeg, error) {
+	setLegLowWatermark(conn)
 	c.stateMu.Lock()
 	c.legsMu.Lock()
 	if !c.reserved[id] || c.legs[id] != nil || c.isDone() {
@@ -170,7 +195,8 @@ func (c *mpCore) commitLegWithReadPreamble(id uint8, conn net.Conn, onClose func
 		send: make(chan wireFrame, 1), control: make(chan wireFrame, 32), feedback: make(chan wireFrame, 1),
 		telemetry: make(chan struct{}, 1), shutdown: make(chan legShutdownRequest, 1),
 		onClose: onClose, done: make(chan struct{}), writerDone: make(chan struct{}), readerDone: make(chan struct{}),
-		path: stream.Path{Generation: c.nextGeneration},
+		path:    stream.Path{Generation: c.nextGeneration},
+		addedAt: time.Now(),
 	}
 	leg.ready.Store(preamble == nil)
 	leg.path.ReleaseFlight = func(prepaid bool) {
@@ -203,9 +229,6 @@ func (c *mpCore) commitLegWithReadPreamble(id uint8, conn net.Conn, onClose func
 	c.legsMu.Unlock()
 	c.stateMu.Unlock()
 	wakeFlow(c.pumpWake)
-	if id == 1 {
-		c.notifyLeg1Active()
-	}
 	return leg, nil
 }
 
@@ -215,7 +238,9 @@ func (c *mpCore) addLeg(id uint8, conn net.Conn, onClose func(error)) (*mpLeg, e
 
 func (c *mpCore) addLegWithReadPreamble(id uint8, conn net.Conn, onClose func(error), preamble func(net.Conn) error) (*mpLeg, error) {
 	if err := c.reserveLeg(id); err != nil {
-		return nil, err
+		if err = c.awaitLegSlot(id, err); err != nil {
+			return nil, err
+		}
 	}
 	leg, err := c.commitLegWithReadPreamble(id, conn, onClose, preamble)
 	if err != nil {
@@ -272,7 +297,7 @@ func (c *mpCore) waitTXSpace(app *logicalConn) error {
 	var blocked time.Time
 	defer func() {
 		if !blocked.IsZero() {
-			c.writerReleasedAt.Store(time.Now().UnixNano())
+			c.writerReleasedAt.Store(monoNanos(time.Now()))
 			c.writerWaiting.Store(false)
 			c.backpressNS.Add(uint64(time.Since(blocked)))
 		}
@@ -322,7 +347,7 @@ func (c *mpCore) waitTXSpace(app *logicalConn) error {
 // writerBacklogged reports whether the application recently had more data
 // than the session would accept, so it is not yet at the end of a transfer.
 func (c *mpCore) writerBacklogged(now time.Time) bool {
-	return c.writerWaiting.Load() || now.UnixNano()-c.writerReleasedAt.Load() < int64(writerBacklogHold)
+	return c.writerWaiting.Load() || monoNanos(now)-c.writerReleasedAt.Load() < int64(writerBacklogHold)
 }
 
 // writerBacklogHold bridges the gap between consecutive blocked Writes.
@@ -337,20 +362,61 @@ const (
 	historyFloor    = 4 << 20
 )
 
-// carryingLegsLocked returns the legs that currently receive new data, and
-// their summed delivery rate (bytes/s) and largest smoothed delivery RTT.
+// backupGrace is how long a new session waits for its other legs to join
+// before legs that are backups in both directions attach.
+const backupGrace = 2 * time.Second
+
+// needsBackup reports whether the session lacks a ready leg that is not a
+// backup in either direction, so that legs that are backups in both
+// directions must attach. A new session waits backupGrace for its legs to
+// join, unless the health check excludes every such leg anyway. It takes
+// stateMu.
+func (c *mpCore) needsBackup() bool {
+	full := uint8(1<<maxLegs - 1)
+	tx, rx := c.cfg.FullMask|c.cfg.SmallMask, c.cfg.PeerMask
+	if tx == 0 {
+		tx = full
+	}
+	if rx == 0 {
+		rx = full
+	}
+	var ready uint8
+	c.stateMu.Lock()
+	for _, leg := range c.availableLegs() {
+		if leg.ready.Load() && c.usableLeg(leg) {
+			ready |= 1 << leg.id
+		}
+	}
+	c.stateMu.Unlock()
+	if ready&tx != 0 && ready&rx != 0 {
+		return false
+	}
+	if recovery := c.cfg.Recovery; recovery != nil {
+		allowed := uint8(recovery.mask.Load())
+		if allowed&tx == 0 || allowed&rx == 0 {
+			return true
+		}
+	}
+	return time.Since(c.startedAt) >= backupGrace
+}
+
+// carryingRateLocked returns the delivery rate (bytes/s) of the legs that
+// currently take new data, and their largest smoothed delivery RTT: a bulk
+// flow is aggregated over its tier, so their rates add up; every leg of a
+// small flow carries all of it, so the fastest sets its rate.
 func (c *mpCore) carryingRateLocked() (float64, time.Duration) {
 	rate, rtt := float64(0), time.Duration(0)
-	saving := c.trafficSavingSecondaryLocked()
-	preferred := c.preferredDataLeg()
+	bulk := c.active.Load()
+	tier := c.tierMaskLocked(bulk)
 	for _, leg := range c.availableLegs() {
-		if !c.active.Load() && leg != preferred {
+		if tier&(1<<leg.id) == 0 {
 			continue
 		}
-		if saving != nil && leg != saving {
-			continue
+		if bulk {
+			rate += leg.path.Rate
+		} else {
+			rate = max(rate, leg.path.Rate)
 		}
-		rate += leg.path.Rate
 		rtt = max(rtt, leg.path.SRTT)
 	}
 	return rate, rtt

@@ -225,7 +225,6 @@ func TestClientFastOpenCloseBeforeWriteUnblocksHandshake(t *testing.T) {
 
 func TestEarlyLogicalConnSendsPayloadWithHello(t *testing.T) {
 	cfg := testCoreConfig()
-	cfg.ActivationAfterBytes = 1 << 20
 	clientCore, clientApp := newCore(context.Background(), cfg)
 	serverCore, _ := newCore(context.Background(), cfg)
 	defer clientCore.Close()
@@ -395,5 +394,27 @@ func TestEarlyLogicalConnPreservesHalfClose(t *testing.T) {
 	}
 	if _, loaded := any(earlyConn).(N.WriteCloser); !loaded {
 		t.Fatal("early logical connection lost CloseWrite support")
+	}
+}
+
+// A joining early-write leg whose first frame is a probe sends
+// its hello alone and then the probe, instead of failing the leg.
+func TestClientFastOpenControlFrameFirst(t *testing.T) {
+	message := helloMessage{Session: [16]byte{4, 4}, LegID: 2, FrameSize: 64 * 1024, Destination: "example.com:443"}
+	spy := new(fastOpenSpyConn)
+	conn, err := newClientFastOpenConn(spy, message, time.Now().Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = writeWireFrame(conn, wireFrame{typ: frameTypePing, seq: 7}); err != nil {
+		t.Fatal(err)
+	}
+	hello, err := encodeHello(message)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writes := spy.snapshotWrites()
+	if len(writes) != 2 || !bytes.Equal(writes[0], hello) || len(writes[1]) != controlFrameHeaderSize || writes[1][0] != frameTypePing {
+		t.Fatalf("writes = %d, want the hello and then the probe", len(writes))
 	}
 }

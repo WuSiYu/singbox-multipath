@@ -20,6 +20,7 @@ import (
 	E "github.com/sagernet/sing/common/exceptions"
 	M "github.com/sagernet/sing/common/metadata"
 	N "github.com/sagernet/sing/common/network"
+	"github.com/sagernet/sing/common/ntp"
 	"github.com/sagernet/sing/service"
 )
 
@@ -34,21 +35,23 @@ type Outbound struct {
 	logger           log.ContextLogger
 	tags             []string
 	children         []adapter.Outbound
-	udpTag           string
-	udpOutbound      adapter.Outbound
 	aggregation      M.Socksaddr
 	tcpFastOpen      bool
+	connectTime      [maxLegs]atomic.Int64 // moving average, nanoseconds
+	legRTT           [maxLegs]atomic.Int64 // moving average of control and probe round trips, ns
+	confirmed        atomic.Bool           // a hello was accepted
+	versionMismatch  atomic.Bool           // the server refused our protocol version
 	cfg              coreConfig
 	policy           sessionPolicy
 	handshakeTimeout time.Duration
 	statusFile       string
 	status           *outboundStatus
-	failoverEnabled  bool
 	failoverTimeout  time.Duration
 	failbackDelay    time.Duration
 	recovery         *recoveryClient
 	psk              string
-	legAttempts      [2]atomic.Uint64
+	clock            *helloClock // NTP time for hello timestamps; nil: the system clock
+	legAttempts      [maxLegs]atomic.Uint64
 
 	// Sessions outlive the loss of their legs, so Close ends them itself
 	// instead of leaving them to redial through closed children.
@@ -58,46 +61,67 @@ type Outbound struct {
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.MultipathOutboundOptions) (adapter.Outbound, error) {
-	warnDeprecated(logger, options.MultipathDeprecatedFlatOptions, "")
-	warnDeprecated(logger, options.Upload.MultipathDeprecatedNames, "upload.")
-	warnDeprecated(logger, options.Download.MultipathDeprecatedNames, "download.")
-	if len(options.Outbounds) != 2 {
-		return nil, E.New("multipath PoC requires exactly 2 outbounds")
+	if err := replacedError(options.MultipathReplacedOptions); err != nil {
+		return nil, err
+	}
+	if len(options.Legs) < 2 || len(options.Legs) > maxLegs {
+		return nil, E.New("multipath requires 2 to ", maxLegs, " legs")
 	}
 	if options.Server == "" || options.ServerPort == 0 {
 		return nil, E.New("missing multipath server/server_port")
 	}
-	preferred := options.Preferred
-	if preferred == "" {
-		preferred = options.Outbounds[0]
+	smallMbps := uint32(defaultSmallFlowMbps)
+	if options.SmallFlowMbps != nil {
+		smallMbps = *options.SmallFlowMbps
 	}
-	preferredIndex := slices.Index(options.Outbounds, preferred)
-	if preferredIndex < 0 {
-		return nil, E.New("preferred outbound is not in outbounds: ", preferred)
+	base := directionPolicy{
+		QueueFrames: options.QueueFrames, SmallBytesPS: uint64(smallMbps) * 1_000_000 / 8, BulkFallback: options.BulkFallback,
+		SmallDatagrams: options.SmallFlowDatagrams, SmallFEC: options.SmallFlowFEC,
+		SendBufferBytes: options.SendBufferBytes.Value(), ReceiveWindowBytes: options.ReceiveWindowBytes.Value(),
+		PathStallTimeoutMin: time.Duration(options.PathStallTimeoutMin),
 	}
-	tags := append([]string(nil), options.Outbounds...)
-	if preferredIndex != 0 {
-		tags[0], tags[preferredIndex] = tags[preferredIndex], tags[0]
+	policy := sessionPolicy{Upload: base, Download: base}
+	tags := make([]string, len(options.Legs))
+	for index, leg := range options.Legs {
+		if leg.Outbound == "" {
+			return nil, E.New("multipath leg ", index, " has no outbound")
+		}
+		if slices.Contains(tags[:index], leg.Outbound) {
+			return nil, E.New("multipath legs must use different outbounds: ", leg.Outbound)
+		}
+		tags[index] = leg.Outbound
+		for _, direction := range [...]struct {
+			value  string
+			policy *directionPolicy
+		}{{leg.Upload, &policy.Upload}, {leg.Download, &policy.Download}} {
+			mode, err := parseLegMode(direction.value)
+			if err != nil {
+				return nil, err
+			}
+			switch mode {
+			case legModeAll:
+				direction.policy.FullMask |= 1 << index
+			case legModeSmall:
+				direction.policy.SmallMask |= 1 << index
+			}
+		}
 	}
-	udpTag := options.UDPOutbound
-	if udpTag == "" {
-		udpTag = preferred
+	if policy.Upload.FullMask == 0 || policy.Download.FullMask == 0 {
+		return nil, E.New("no multipath leg carries all flows: set upload and download of at least one leg to all")
 	}
 	failoverTimeout, failbackDelay, err := recoveryDurations(time.Duration(options.FailoverTimeout), time.Duration(options.FailbackDelay))
 	if err != nil {
 		return nil, err
 	}
-	if options.FailoverEnabled && !slices.Contains(tags, udpTag) {
-		return nil, E.New("failover requires udp_outbound to be one of the two legs")
-	}
 	frameSize := options.FrameSize.Value()
 	if frameSize == 0 {
-		frameSize = 64 * 1024
+		// 32 KiB: same throughput as 64 KiB, less memory per session and
+		// shorter waits for interactive frames on a busy CPU.
+		frameSize = 32 * 1024
 	}
 	if frameSize < 1024 || frameSize > maxFramePayload {
 		return nil, E.New("invalid frame_size")
 	}
-	policy := sessionPolicy{Upload: policyFromOptions(options.Upload), Download: policyFromOptions(options.Download)}
 	if err := policy.validate(int(frameSize)); err != nil {
 		return nil, err
 	}
@@ -117,25 +141,20 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if handshakeTimeout < time.Second || handshakeTimeout > time.Minute {
 		return nil, E.New("invalid handshake_timeout")
 	}
-	dependencies := append([]string(nil), options.Outbounds...)
-	if !slices.Contains(dependencies, udpTag) {
-		dependencies = append(dependencies, udpTag)
-	}
 	return &Outbound{
-		Adapter:          outbound.NewAdapter(C.TypeMultipath, tag, []string{N.NetworkTCP, N.NetworkUDP}, dependencies),
+		Adapter:          outbound.NewAdapter(C.TypeMultipath, tag, []string{N.NetworkTCP, N.NetworkUDP}, append([]string(nil), tags...)),
 		ctx:              ctx,
 		manager:          service.FromContext[adapter.OutboundManager](ctx),
 		logger:           logger,
 		tags:             tags,
-		udpTag:           udpTag,
 		aggregation:      M.ParseSocksaddrHostPort(options.Server, options.ServerPort),
 		tcpFastOpen:      options.TCPFastOpen == nil || *options.TCPFastOpen,
 		handshakeTimeout: handshakeTimeout,
 		statusFile:       options.StatusFile,
-		failoverEnabled:  options.FailoverEnabled,
 		failoverTimeout:  failoverTimeout,
 		failbackDelay:    failbackDelay,
 		psk:              options.PSK,
+		clock:            newHelloClock(ntp.TimeFuncFromContext(ctx)),
 		cfg:              cfg,
 		policy:           policy}, nil
 }
@@ -153,53 +172,59 @@ func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 		if !slices.Contains(child.Network(), N.NetworkTCP) {
 			return E.New("multipath child does not support TCP: ", tag)
 		}
+		if !slices.Contains(child.Network(), N.NetworkUDP) {
+			o.logger.Warn("multipath child ", tag, " does not relay UDP: UDP uses the other legs")
+		}
 		o.children[index] = child
-		if o.failoverEnabled && !slices.Contains(child.Network(), N.NetworkUDP) {
-			return E.New("failover requires TCP and UDP on both legs: ", tag)
+	}
+	// Datagram copies of TCP data help only where the child relays UDP
+	// natively; a UDP stream relayed over TCP (Trojan, VLESS, VMess,
+	// Shadowsocks UoT) has the head-of-line blocking they avoid. The mask
+	// travels in the policy, so the server copies on the same legs.
+	if o.policy.Upload.SmallDatagrams {
+		var legs uint8
+		for index, child := range o.children {
+			if nativeUDPChild(child.Type()) {
+				legs |= 1 << index
+			}
 		}
+		if legs == 0 {
+			o.logger.Warn("multipath small_flow_datagrams: no leg relays UDP natively (Hysteria2, TUIC, WireGuard, direct or SOCKS); no datagram copies are sent")
+		}
+		o.policy.Upload.DatagramLegs, o.policy.Download.DatagramLegs = legs, legs
+		o.cfg.DatagramLegMask = legs
 	}
-	udpOutbound, loaded := o.manager.Outbound(o.udpTag)
-	if !loaded {
-		return E.New("multipath UDP outbound not found: ", o.udpTag)
-	}
-	if !slices.Contains(udpOutbound.Network(), N.NetworkUDP) {
-		return E.New("multipath UDP outbound does not support UDP: ", o.udpTag)
-	}
-	o.udpOutbound = udpOutbound
 	scope.Add(o.Close)
-	if o.failoverEnabled {
-		var err error
-		o.recovery, err = newRecoveryClient(o)
-		if err != nil {
-			return err
-		}
-		o.cfg.Recovery = &o.recovery.policy
+	var err error
+	o.recovery, err = newRecoveryClient(o)
+	if err != nil {
+		return err
 	}
+	o.cfg.Recovery = &o.recovery.policy
 	if o.statusFile != "" {
-		var legTypes [2]string
+		var legTypes [maxLegs]string
 		for index, child := range o.children {
 			legTypes[index] = child.Type()
 		}
 		o.status = newOutboundStatus(o.statusFile, outboundStatusConfig{
 			tag:              o.Tag(),
 			aggregation:      o.aggregation.String(),
-			udpOutbound:      o.udpTag,
 			tcpFastOpen:      o.tcpFastOpen,
 			handshakeTimeout: o.handshakeTimeout,
-			legTags:          [2]string{o.tags[0], o.tags[1]},
+			legTags:          legTagArray(o.tags),
 			legTypes:         legTypes,
 			cfg:              o.cfg,
 			policy:           o.policy,
 			recovery:         o.recovery,
+			serverProtocol:   o.serverProtocol,
+			attempts:         func(index int) uint64 { return o.legAttempts[index].Load() },
 		})
 		o.status.start(o.ctx, func(err error) {
 			o.logger.Warn("write multipath status: ", err)
 		})
 	}
 	o.cfg.Memory.startLogging(o.ctx, o.logger, "client")
-	if o.recovery != nil {
-		o.recovery.start()
-	}
+	o.recovery.start()
 	return nil
 }
 
@@ -245,23 +270,19 @@ func (o *Outbound) trackSession(core *mpCore) bool {
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	switch N.NetworkName(network) {
 	case N.NetworkUDP:
-		if o.recovery != nil {
-			conn, err := o.recovery.listenPacket(ctx, destination)
-			if err != nil {
-				return nil, err
-			}
-			return bufio.NewBindPacketConn(conn, destination), nil
+		if o.recovery == nil {
+			return nil, E.New("multipath outbound is not started")
 		}
-		conn, err := o.udpOutbound.DialContext(ctx, network, destination)
+		conn, err := o.recovery.listenPacket(ctx, destination)
 		if err != nil {
-			return conn, err
+			return nil, err
 		}
-		return o.trackUDPConnection(conn), nil
+		return bufio.NewBindPacketConn(conn, destination), nil
 	case N.NetworkTCP:
 	default:
 		return nil, E.Extend(N.ErrUnknownNetwork, network)
 	}
-	if len(o.children) != 2 {
+	if len(o.children) < 2 {
 		return nil, E.New("multipath outbound is not started")
 	}
 	return o.dialSession(ctx, destination)
@@ -274,15 +295,14 @@ func (o *Outbound) connectionCoreConfig(ctx context.Context, destination M.Socks
 	cfg.OnProtocolError = func(err error) {
 		o.logger.ErrorContext(ctx, "multipath protocol error for ", destination, ": ", err)
 	}
-	cfg.OnLeg1Active = func(info activationInfo, reconnect bool) {
-		o.logger.InfoContext(
-			ctx,
-			"multipath leg1 joined data path: side=client destination=", destination,
-			" outbound=", o.tags[1],
-			" reconnect=", reconnect,
-			" ", info.String(),
-		)
+	cfg.OnBulk = func(info activationInfo, bulk bool) {
+		if bulk {
+			o.logger.DebugContext(ctx, "multipath upload to ", destination, " is bulk: ", info.String())
+		} else {
+			o.logger.DebugContext(ctx, "multipath upload to ", destination, " is small again")
+		}
 	}
+	cfg.OnLegRTT = o.noteLegRTT
 	cfg.OnLegFailure = func(legID uint8, stage legFailureStage, err error) {
 		if o.status != nil {
 			o.status.recordLegError(legID, string(stage), destination.String(), statusSessionID(sessionID), 0, err, time.Now())
@@ -291,17 +311,18 @@ func (o *Outbound) connectionCoreConfig(ctx context.Context, destination M.Socks
 	return cfg
 }
 
-func (o *Outbound) registerStatusSession(sessionID [16]byte, destination string, core *mpCore, phase int32) *statusSession {
+func (o *Outbound) registerStatusSession(sessionID [16]byte, destination string, core *mpCore) *statusSession {
 	if o.status == nil {
 		return nil
 	}
-	return o.status.addSession(sessionID, destination, core, phase)
+	return o.status.addSession(sessionID, destination, core)
 }
 
 func (o *Outbound) clientHandshake(ctx context.Context, conn net.Conn, message helloMessage) (err error) {
 	if err = ctx.Err(); err != nil {
 		return err
 	}
+	defer func() { o.noteHandshake(message, err) }()
 	// A socket deadline does not observe early context cancellation. Close a
 	// pending hello immediately when its owner disappears, but detach the
 	// callback before handing an established connection back to the caller.
@@ -369,33 +390,135 @@ func needsHandshakeForWrite(conn net.Conn) bool {
 }
 
 func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if o.recovery != nil {
-		return o.recovery.listenPacket(ctx, destination)
-	}
-	if o.udpOutbound == nil {
+	if o.recovery == nil {
 		return nil, E.New("multipath outbound is not started")
 	}
-	conn, err := o.udpOutbound.ListenPacket(ctx, destination)
+	return o.recovery.listenPacket(ctx, destination)
+}
+
+// directPacket sends UDP through the child of the leg new sessions start on,
+// not through the multipath server: no leg has ever relayed UDP to it.
+func (o *Outbound) directPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
+	id := o.createLeg()
+	if !slices.Contains(o.children[id].Network(), N.NetworkUDP) {
+		for index, other := range o.children {
+			if slices.Contains(other.Network(), N.NetworkUDP) {
+				id = byte(index)
+				break
+			}
+		}
+	}
+	conn, err := o.children[id].ListenPacket(ctx, destination)
 	if err != nil {
 		return conn, err
 	}
-	return o.trackUDPPacketConnection(conn), nil
+	return o.trackUDPPacketConnection(id, conn), nil
 }
 
-func (o *Outbound) trackUDPConnection(conn net.Conn) net.Conn {
-	if o.status == nil {
-		return conn
-	}
-	return bufio.NewCounterConn(conn, []N.CountFunc{o.status.countUDPRX}, []N.CountFunc{o.status.countUDPTX})
-}
-
-func (o *Outbound) trackUDPPacketConnection(conn net.PacketConn) net.PacketConn {
-	if o.status == nil {
+// trackUDPPacketConnection counts direct UDP on leg id as the node's UDP
+// and as the leg's data and wire traffic.
+func (o *Outbound) trackUDPPacketConnection(id byte, conn net.PacketConn) net.PacketConn {
+	s := o.status
+	if s == nil || id >= maxLegs {
 		return conn
 	}
 	return bufio.NewNetPacketConn(bufio.NewCounterPacketConn(
 		bufio.NewPacketConn(conn),
-		[]N.CountFunc{o.status.countUDPRX},
-		[]N.CountFunc{o.status.countUDPTX},
+		[]N.CountFunc{func(n int64) {
+			s.countUDPRX(n)
+			s.udpLegCounters[id].rxBytes.Add(uint64(n))
+			s.legWire[id].rx.Add(uint64(n))
+		}},
+		[]N.CountFunc{func(n int64) {
+			s.countUDPTX(n)
+			s.udpLegCounters[id].txBytes.Add(uint64(n))
+			s.legWire[id].tx.Add(uint64(n))
+		}},
 	))
+}
+
+// legTagArray copies leg tags into the status array.
+func legTagArray(tags []string) (out [maxLegs]string) {
+	copy(out[:], tags)
+	return
+}
+
+// noteHandshake learns from a hello result whether the server speaks this
+// protocol version.
+func (o *Outbound) noteHandshake(message helloMessage, err error) {
+	if err == nil {
+		o.confirmed.Store(true)
+		o.versionMismatch.Store(false)
+		return
+	}
+	var versionErr *helloVersionError
+	reason, rejected := helloRejectReasonFromError(err)
+	if errors.As(err, &versionErr) || rejected && reason == helloRejectVersion {
+		if !o.versionMismatch.Swap(true) {
+			o.logger.Error("multipath server speaks another protocol version: upgrade client and server together (", err, ")")
+		}
+	}
+}
+
+// serverProtocol is the server's protocol version for the status page:
+// this one once a hello was accepted, -1 after a version refusal, 0 before
+// any handshake.
+func (o *Outbound) serverProtocol() int {
+	switch {
+	case o.versionMismatch.Load():
+		return -1
+	case o.confirmed.Load():
+		return int(helloVersion)
+	}
+	return 0
+}
+
+func (o *Outbound) uploadMode(id byte) legMode   { return o.policy.Upload.mode(id) }
+func (o *Outbound) downloadMode(id byte) legMode { return o.policy.Download.mode(id) }
+
+// noteLegRTT keeps a moving average of a leg's round trip, measured by the
+// recovery control exchange and by the sessions' probes.
+func (o *Outbound) noteLegRTT(id byte, rtt time.Duration) {
+	if int(id) >= maxLegs || rtt <= 0 {
+		return
+	}
+	for {
+		old := o.legRTT[id].Load()
+		next := int64(rtt)
+		if old > 0 {
+			next = (7*old + int64(rtt)) / 8
+		}
+		if o.legRTT[id].CompareAndSwap(old, next) {
+			return
+		}
+	}
+}
+
+// createLeg is the leg a new session is created on: among the legs the
+// health check allows, those carrying all uploads first, then small ones,
+// then backups, each by shortest measured round trip (unmeasured last,
+// then in leg order).
+func (o *Outbound) createLeg() byte {
+	best, bestTier, bestRTT := byte(0), legMode(255), int64(0)
+	for id := byte(0); id < byte(len(o.tags)); id++ {
+		if o.recovery != nil && !o.recovery.policy.allows(id) {
+			continue
+		}
+		tier, rtt := o.uploadMode(id), o.legRTT[id].Load()
+		better := tier < bestTier || tier == bestTier && rtt > 0 && (bestRTT == 0 || rtt < bestRTT)
+		if better {
+			best, bestTier, bestRTT = id, tier, rtt
+		}
+	}
+	return best
+}
+
+// nativeUDPChild reports whether an outbound type relays UDP as datagrams,
+// not inside a TCP stream.
+func nativeUDPChild(outboundType string) bool {
+	switch outboundType {
+	case C.TypeHysteria2, C.TypeHysteria, C.TypeTUIC, C.TypeWireGuard, C.TypeDirect, C.TypeSOCKS:
+		return true
+	}
+	return false
 }

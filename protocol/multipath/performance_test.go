@@ -120,8 +120,8 @@ func TestPerformanceHealthyLinks(t *testing.T) {
 					receivers = append(receivers, right)
 					sources = append(sources, app)
 					targets = append(targets, peer)
-					left.activate(activationInfo{Reason: activationReasonBytes})
-					right.activate(activationInfo{Reason: activationReasonBytes})
+					left.enterBulk(activationInfo{Reason: activationReasonQueue})
+					right.enterBulk(activationInfo{Reason: activationReasonQueue})
 					for id := uint8(0); id < 2; id++ {
 						a, b := net.Pipe()
 						rate, delay := int64(tc.rate0*1_000_000/8/parallel), time.Duration(tc.rtt0)*time.Millisecond/2

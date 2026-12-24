@@ -15,31 +15,107 @@ import (
 func (c *mpCore) pumpLoop() {
 	timer := time.NewTimer(time.Second)
 	defer timer.Stop()
-	var lastFeedback time.Time
+	var lastFeedback, lastStreamFeedback time.Time
+	var lastFeedbackSeen uint64
+	var received flowRate // what arrives in order, for the feedback datagrams
+	streamOwed, lastStreamPressure := false, false
+	var copyDue time.Time // a feedback copy was skipped for spacing; it is due then
+	// excludedSince is, per leg id, when the shared health check was first
+	// seen excluding it; zero while it allows it.
+	var excludedSince [maxLegs]time.Time
+	// A verdict of the shared health check is acted on at once: the channel
+	// is taken before the mask is read, so that a change after the read
+	// wakes the next wait.
+	var verdict <-chan struct{}
+	if c.cfg.Recovery != nil {
+		verdict = c.cfg.Recovery.changes()
+	}
 	for {
 		select {
 		case <-c.done:
 			return
 		case <-c.pumpWake:
 		case <-timer.C:
+		case <-verdict:
+		}
+		if c.cfg.Recovery != nil {
+			verdict = c.cfg.Recovery.changes()
 		}
 		now := time.Now()
+		newlyExcluded := false
 		if c.cfg.Recovery != nil {
+			var attached [maxLegs]*mpLeg
 			for _, leg := range c.availableLegs() {
-				if !c.cfg.Recovery.allows(leg.id) {
+				attached[leg.id] = leg
+			}
+			for id := range uint8(maxLegs) {
+				leg := attached[id]
+				if c.cfg.Recovery.allows(id) {
+					// Allowed again, a leg that was attached when the check
+					// excluded it closes, and is dialed again: its connection
+					// may have died with the path while the check's own came
+					// back, and a fresh one inherits no backed-off
+					// retransmission timer. One that joined since is fresh.
+					if leg != nil && !excludedSince[id].IsZero() && leg.addedAt.Before(excludedSince[id]) {
+						c.legFailed(leg, legFailureReadData, errPathUnavailable)
+					}
+					excludedSince[id] = time.Time{}
+					continue
+				}
+				if excludedSince[id].IsZero() {
+					excludedSince[id] = now
+					newlyExcluded = newlyExcluded || leg != nil
+				}
+				if leg != nil && now.Sub(leg.lastHeard()) >= excludedLegSilence {
 					c.legFailed(leg, legFailureReadData, errPathUnavailable)
 				}
 			}
+		}
+		// Taken before stateMu: they consult the recovery state.
+		datagramData, datagramFeedback := c.datagramLegs(false), c.datagramLegs(true)
+		var paths [maxLegs]datagramPath
+		if datagramData != 0 {
+			paths = c.datagramPaths()
+		}
+		var reports [maxLegs]legReport
+		var reported byte
+		if datagramFeedback != 0 && c.cfg.DatagramReport != nil {
+			reports, reported = c.cfg.DatagramReport()
 		}
 		c.stateMu.Lock()
 		if c.isDone() {
 			c.stateMu.Unlock()
 			return
 		}
-		wait := time.Second
-		primary := c.pickControlLeg(now)
-		if c.cfg.Recovery != nil && now.Sub(lastFeedback) >= time.Second {
+		if newlyExcluded {
+			// As when a leg fails: the peer's path receipts may have gone
+			// only on the excluded leg, so the others carry the current
+			// feedback at once. What the leg holds is repaired once it
+			// stalls, as on any leg.
 			c.feedbackDirty = true
+		}
+		c.dgPaths = paths
+		wait := time.Second
+		primary := c.pickControlLegLocked(now)
+		// Feedback goes out at least once a second while data arrive; an
+		// idle session repeats its unchanged feedback only every
+		// idleFeedbackInterval. The shared health checks, not these frames,
+		// find dead legs, and a thousand idle connections must not keep
+		// every radio awake.
+		if c.cfg.Recovery != nil && now.Sub(lastFeedback) >= time.Second && (c.rx.MaxSeen != lastFeedbackSeen || now.Sub(lastFeedback) >= idleFeedbackInterval) {
+			c.feedbackDirty = true
+		}
+		// The last feedback of a burst often comes within feedbackCopyInterval
+		// of the previous copy and went on the control leg alone. If that leg
+		// failed silently, the peer would miss the path receipts of the other
+		// legs, take them for stalled and wait for idle feedback; so a copy
+		// skipped for spacing goes out once the spacing allows.
+		if !copyDue.IsZero() {
+			if now.Before(copyDue) {
+				wait = min(wait, copyDue.Sub(now))
+			} else {
+				copyDue, c.feedbackDirty = time.Time{}, true
+			}
 		}
 		// The node asked for the receive window to be recomputed: another
 		// session waits for memory this one may not use. Only the control
@@ -53,31 +129,105 @@ func (c *mpCore) pumpLoop() {
 			}
 		}
 		// A sender paused by our "full" report must learn promptly when room
-		// returns, even if nothing arrives or is read meanwhile.
+		// returns, even if nothing arrives or is read meanwhile. While the
+		// node stays full there is nothing new to tell (arrivals and reads
+		// send feedback themselves), so every session on a crowded node
+		// does not repeat it.
 		if c.reportedFull {
-			if now.Sub(lastFeedback) >= 20*time.Millisecond {
+			if now.Sub(lastFeedback) >= 20*time.Millisecond && c.memory.receiveRoom() >= 2*int64(c.cfg.FrameSize) {
 				c.feedbackDirty = true
 			}
 			wait = min(wait, 20*time.Millisecond)
 		}
-		if primary != nil && c.feedbackDirty {
+		// Feedback skipped on the streams while datagrams carried it is
+		// sent there within datagramStreamFeedback, so the session and the
+		// path receipts never depend on datagrams alone. The deadline holds
+		// across wakeups that send no feedback.
+		if streamOwed && primary != nil {
+			if due := datagramStreamFeedback - now.Sub(lastStreamFeedback); due <= 0 {
+				c.feedbackDirty = true
+			} else {
+				wait = min(wait, due)
+			}
+		}
+		// Data arriving by datagram prove that the peer has the session, so
+		// their feedback goes as datagrams before any leg is ready: a
+		// client's first leg is not until the hello's reply arrives on its
+		// stream, which a lossy leg delays by round trips, and meanwhile
+		// the peer would resend everything it sent as datagrams and wait
+		// for a window update.
+		datagramOnly := primary == nil && datagramFeedback != 0 && !c.datagramRXAt.IsZero()
+		if (primary != nil || datagramOnly) && c.feedbackDirty {
 			if now.Sub(lastFeedback) >= 5*time.Millisecond || c.rx.Complete() {
 				c.legsMu.RLock()
 				feedback := c.feedbackLockedWithoutLegs()
 				c.legsMu.RUnlock()
 				frame := wireFrame{typ: frameTypeWindow, flow: feedback}
-				blocked := primary.blockedFor(now)
-				for _, leg := range c.availableLegs() {
-					// Feedback goes on the least blocked leg. The other leg
-					// carries a copy at least every 20 ms, or immediately when
-					// the chosen leg's writer is stuck, so ACKs, windows and
-					// path receipts never depend on a single path.
-					if leg == primary || !controlOnly && leg.ready.Load() && (now.Sub(leg.feedbackAt) >= feedbackCopyInterval || blocked >= max(10*time.Millisecond, leg.path.SRTT/2)) {
-						leg.queueFeedback(frame, now)
+				// With datagram feedback (small_flow_datagrams), feedback for
+				// a small flow goes on the streams only now and then: each
+				// copy there is one more packet whose loss holds back the
+				// data behind it on that stream.
+				// This applies only while the peer's data copies actually
+				// arrive by datagram; a change of the pressure flag (a paused
+				// sender learning that room returned) always takes the streams.
+				onStreams := true
+				pressure := feedback.Flags&flowFlagPressure != 0
+				// Feedback goes as datagrams for a small flow: unless its data
+				// arrive at a quarter of the peer's small flow rate or more,
+				// the rate at which the peer moves a flow to the streams.
+				// A bulk flow's feedback stays on the streams, as with
+				// datagrams off. Data arriving as datagrams, which their
+				// acknowledgements recover, and a session no stream can
+				// carry feedback for yet always have it. Like the streams'
+				// copies, none on backups unless only backups carry small
+				// flows now: they may be metered.
+				active := !c.datagramRXAt.IsZero() && now.Sub(c.datagramRXAt) < datagramActiveWindow
+				var feedbackLegs byte
+				if !controlOnly && datagramFeedback != 0 {
+					bulk := received.update(c.rx.Ack(), now)*bottleneckShare >= float64(c.cfg.PeerSmallRate)
+					if active || primary == nil || !bulk {
+						feedbackLegs = c.datagramTierLocked(datagramFeedback)
 					}
 				}
+				if feedbackLegs != 0 {
+					var sacks []stream.Range
+					if active {
+						sacks = c.rx.ReceivedRanges(maxFlowSACKs, sackSpan)
+					}
+					c.queueDatagramFeedbackLocked(frame, sacks, active, reports, reported, feedbackLegs)
+					onStreams = !active || pressure != lastStreamPressure || c.reportedFull || c.rx.Complete() || now.Sub(lastStreamFeedback) >= datagramStreamFeedback
+				}
+				if primary == nil {
+					onStreams = false // the streams take it once a leg is ready
+				}
+				if onStreams {
+					blocked := primary.blockedFor(now)
+					if !controlOnly {
+						copyDue = time.Time{}
+					}
+					for _, leg := range c.availableLegs() {
+						// Feedback goes on the least blocked leg. The other leg
+						// carries a copy at least every 20 ms, or immediately when
+						// the chosen leg's writer is stuck, so ACKs, windows and
+						// path receipts never depend on a single path.
+						// Backups carry no copies: they may be metered. Nor do
+						// legs the health check excludes.
+						copies := leg != primary && !controlOnly && leg.ready.Load() && c.txMode(leg.id) != legModeBackup && c.legAllowed(leg)
+						if leg == primary || copies && (now.Sub(leg.feedbackAt) >= feedbackCopyInterval || blocked >= max(10*time.Millisecond, leg.path.SRTT/2)) {
+							leg.queueFeedback(frame, now)
+						} else if copies {
+							if due := leg.feedbackAt.Add(feedbackCopyInterval); copyDue.IsZero() || due.Before(copyDue) {
+								copyDue = due
+							}
+						}
+					}
+					lastStreamFeedback, streamOwed, lastStreamPressure = now, false, pressure
+				} else {
+					streamOwed = true
+					wait = min(wait, datagramStreamFeedback-now.Sub(lastStreamFeedback))
+				}
 				c.feedbackDirty = false
-				lastFeedback = now
+				lastFeedback, lastFeedbackSeen = now, c.rx.MaxSeen
 			} else {
 				wait = 5*time.Millisecond - now.Sub(lastFeedback)
 			}
@@ -121,6 +271,28 @@ func (c *mpCore) pumpLoop() {
 			} else if sent {
 				continue
 			}
+			// Pieces that went as datagrams only are repaired before new
+			// data go out.
+			if sent, err := c.repairDatagramsLocked(datagramData, now); err != nil {
+				pumpErr = err
+				break
+			} else if sent {
+				continue
+			}
+			if c.redundantLocked() {
+				if sent, err := c.mirrorLocked(now); err != nil {
+					pumpErr = err
+					break
+				} else if sent {
+					continue
+				}
+				// A small flow's new data go as datagrams only where UDP
+				// works; mirrorLocked copies them to the other legs.
+				if datagramData != 0 && c.sendDatagramDataLocked(datagramData, now) {
+					attempts--
+					continue
+				}
+			}
 			segment, ok := c.tx.NextRange(c.cfg.FrameSize)
 			if !ok {
 				break
@@ -132,6 +304,9 @@ func (c *mpCore) pumpLoop() {
 			if pumpErr = c.submitLocked(leg, segment, false, now); pumpErr != nil {
 				break
 			}
+		}
+		if next := c.nextDatagramDeadlineLocked(now); !next.IsZero() {
+			wait = min(wait, max(next.Sub(now), time.Millisecond))
 		}
 		if primary != nil && c.tx.SendFIN() {
 			if !primary.tryQueueControl(wireFrame{typ: frameTypeFIN, seq: c.tx.FIN}) {
@@ -150,7 +325,7 @@ func (c *mpCore) pumpLoop() {
 				target := primary
 				if !gone && primary == c.finPath {
 					for _, leg := range c.availableLegs() {
-						if leg != c.finPath && leg.ready.Load() {
+						if leg != c.finPath && leg.ready.Load() && c.legAllowed(leg) {
 							target = leg
 						}
 					}
@@ -162,7 +337,9 @@ func (c *mpCore) pumpLoop() {
 			wait = min(wait, 50*time.Millisecond)
 		}
 		c.updateStateCountersLocked()
+		datagrams := c.takeDatagramsLocked()
 		c.stateMu.Unlock()
+		c.sendDatagrams(datagrams)
 		for _, leg := range dead {
 			c.legFailed(leg, legFailureReplay, errLegStalled)
 		}
@@ -176,7 +353,7 @@ func (c *mpCore) pumpLoop() {
 		}
 		c.finishApplicationClose()
 		// Do not let a probe initiate an otherwise lazy TFO connection.
-		if primary != nil && primary.ready.Load() && (c.legCounters[0].txBytes.Load() > 0 || c.legCounters[0].rxBytes.Load() > 0) {
+		if primary != nil && primary.ready.Load() && c.carriedData() {
 			c.scheduleProbes(now)
 		}
 		if !timer.Stop() {
@@ -190,9 +367,26 @@ func (c *mpCore) pumpLoop() {
 }
 
 const (
+	idleFeedbackInterval = 15 * time.Second
 	feedbackCopyInterval = 20 * time.Millisecond
 	deadLegTimeout       = 15 * time.Second
+	// excludedLegSilence is how long a leg the shared health check excludes
+	// stays attached with nothing arriving on it. Excluded, it carries
+	// nothing but probes at once (legAllowed); it closes once the check
+	// allows it again, to be dialed afresh, or once it falls silent this
+	// long: the verdict can land just after the path came back, while the
+	// peer is delivering on the leg, whose copies would be lost with it.
+	excludedLegSilence = deadLegTimeout
 )
+
+// lastHeard is when the latest whole frame arrived on the leg, or when it
+// joined if none has.
+func (l *mpLeg) lastHeard() time.Time {
+	if at := l.readAt.Load(); at != 0 {
+		return monoTime(at)
+	}
+	return l.addedAt
+}
 
 var (
 	errNoLegs     = errors.New("multipath session lost every leg")
@@ -200,19 +394,50 @@ var (
 )
 
 // pickControlLeg chooses the ready leg whose writer is least blocked for
-// connection-level control (feedback, FIN, status). Ties prefer leg0.
+// connection-level control (feedback, FIN, status), a backup only when no
+// other leg is ready. Ties prefer lower leg numbers.
 func (c *mpCore) pickControlLeg(now time.Time) *mpLeg {
+	return c.pickControlLegFrom(now, false)
+}
+
+// pickControlLegLocked is pickControlLeg that also passes over legs whose
+// data this side sent went unacknowledged (stale) while another qualifies:
+// such a leg may have failed silently. Caller holds stateMu.
+func (c *mpCore) pickControlLegLocked(now time.Time) *mpLeg {
+	return c.pickControlLegFrom(now, true)
+}
+
+func (c *mpCore) pickControlLegFrom(now time.Time, avoidStale bool) *mpLeg {
 	var best *mpLeg
 	var bestBlocked time.Duration
+	bestRank := 0
 	for _, leg := range c.availableLegs() {
-		if !leg.ready.Load() || c.cfg.Recovery != nil && !c.cfg.Recovery.allows(leg.id) {
+		if !leg.ready.Load() || !c.legAllowed(leg) {
 			continue
 		}
-		if blocked := leg.blockedFor(now); best == nil || blocked < bestBlocked {
-			best, bestBlocked = leg, blocked
+		rank := 0 // lower is better: a backup last, a stale leg before it
+		if c.txMode(leg.id) == legModeBackup {
+			rank = 2
+		}
+		if avoidStale && leg.path.Stale {
+			rank++
+		}
+		if blocked := leg.blockedFor(now); best == nil || rank < bestRank || rank == bestRank && blocked < bestBlocked {
+			best, bestBlocked, bestRank = leg, blocked, rank
 		}
 	}
 	return best
+}
+
+// carriedData reports whether any leg has carried data, so that a probe
+// does not start an otherwise lazy early-write connection.
+func (c *mpCore) carriedData() bool {
+	for index := range c.legCounters {
+		if c.legCounters[index].txBytes.Load() > 0 || c.legCounters[index].rxBytes.Load() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Caller holds both stateMu and legsMu. Feedback contains whole-path receipt
@@ -382,6 +607,11 @@ func (c *mpCore) repairBudgetLocked(now time.Time) bool {
 func (c *mpCore) handleWindow(message flowMessage) error {
 	c.stateMu.Lock()
 	defer c.stateMu.Unlock()
+	// Datagram copies of feedback may arrive after the session released
+	// its state.
+	if c.isDone() {
+		return nil
+	}
 	// Copies of feedback travel on both legs and may arrive out of order.
 	// The acknowledgement only advances; the rest, the window limit included,
 	// only applies when newer.
@@ -395,6 +625,7 @@ func (c *mpCore) handleWindow(message flowMessage) error {
 		c.peerPressure = message.Flags&flowFlagPressure != 0
 		c.queueRepairsLocked(message.NACKs, now)
 	}
+	c.ackDatagramsLocked(message.SACKs, message.acks, message.ackLegs, now)
 	for _, leg := range c.availableLegs() {
 		if err := leg.path.Feedback(message.Paths[leg.id], now); err != nil {
 			return err
@@ -470,58 +701,63 @@ const maxSkewRTTs = 8
 func (c *mpCore) choosePathLocked(length int) *mpLeg {
 	legs := c.availableLegs()
 	provisionalRate, provisionalDelay := c.provisionalLocked()
-	// Selection policy and transient readiness are distinct: a healthy secondary
-	// remains the sole new-data path while busy or discovery/window constrained.
-	// Only unavailable/stale paths permit primary fallback.
 	// A full receiver asked for a pause: keep at most two frames of new data
 	// in flight until it reports room again; repairs continue meanwhile.
 	if c.peerPressure && c.tx.Next-c.tx.Una >= 2*uint64(c.cfg.FrameSize) {
 		return nil
 	}
-	exclusiveSecondary := c.trafficSavingSecondaryLocked()
 	now := time.Now()
+	// A small flow sends new data on whichever leg of its tier is free
+	// first; mirrorLocked copies it to the others. Early-write legs that
+	// are not ready yet take copies with their hello.
+	if !c.active.Load() {
+		if leg := c.bestIdleLegLocked(nil, uint64(length), false); leg != nil {
+			return leg
+		}
+		return nil
+	}
 	var chosen, best *mpLeg
 	chosenTime, bestTime := math.Inf(1), math.Inf(1)
 	initial := c.initialPipeline()
+	tier := c.tierMaskLocked(true)
+	// Legs still waiting for their early-write hello response take bulk
+	// data only while no leg of the tier is ready.
+	anyReady := false
 	for _, leg := range legs {
-		if exclusiveSecondary != nil && leg != exclusiveSecondary {
+		if tier&(1<<leg.id) != 0 && leg.ready.Load() {
+			anyReady = true
+		}
+	}
+	var completion [maxLegs]float64
+	for _, leg := range legs {
+		if tier&(1<<leg.id) == 0 || anyReady && !leg.ready.Load() {
 			continue
 		}
-		if c.cfg.Recovery != nil && !c.cfg.Recovery.allows(leg.id) {
+		completion[leg.id] = leg.path.CompletionTime(length, provisionalRate, provisionalDelay, now)
+		if completion[leg.id] < bestTime {
+			best, bestTime = leg, completion[leg.id]
+		}
+	}
+	for _, leg := range legs {
+		if tier&(1<<leg.id) == 0 || anyReady && !leg.ready.Load() {
 			continue
-		}
-		if leg.path.Stale {
-			continue
-		}
-		if !c.active.Load() {
-			// Before activation only the preferred data leg carries data.
-			if preferred := c.preferredDataLeg(); preferred != nil && !preferred.busy {
-				return preferred
-			}
-			return nil
-		}
-		// Data are already retained in the send history and receive storage
-		// is accounted by the receiver, so memory never gates a path.
-		if leg.id == 1 && (!c.active.Load() || !leg.ready.Load()) {
-			continue
-		}
-		completion := leg.path.CompletionTime(length, provisionalRate, provisionalDelay, now)
-		if completion < bestTime {
-			best, bestTime = leg, completion
 		}
 		// A penalized path recently held the connection head back; it takes
 		// no new data until its penalty (one of its RTTs) expires.
 		if leg.busy || leg.penaltyUntil.After(now) {
 			continue
 		}
-		if leg.path.Outstanding()+uint64(length) > leg.path.Pipeline(initial, uint64(c.cfg.SendBufferBytes)) {
+		// Until some leg has a rate sample, the best leg is not held to an
+		// initial window: a new connection starts at full speed on it, as
+		// on a single path, while the others are probed with one window.
+		if (provisionalRate > 0 || leg != best) && leg.path.Outstanding()+uint64(length) > leg.path.Pipeline(initial, uint64(c.cfg.SendBufferBytes)) {
 			continue
 		}
-		if completion < chosenTime {
-			chosen, chosenTime = leg, completion
+		if completion[leg.id] < chosenTime {
+			chosen, chosenTime = leg, completion[leg.id]
 		}
 	}
-	if chosen == nil || exclusiveSecondary != nil || chosen == best {
+	if chosen == nil || chosen == best {
 		return chosen
 	}
 	bestRate := best.path.Rate
@@ -560,7 +796,9 @@ func (c *mpCore) choosePathLocked(length int) *mpLeg {
 
 func (c *mpCore) submitLocked(leg *mpLeg, segment stream.Segment, repair bool, now time.Time) error {
 	prepaid := false
-	essential := leg.id == 0 || leg == c.preferredDataLeg()
+	// Legs of the current tier may prepay a few frames under memory
+	// pressure, so that the flow always progresses.
+	essential := c.currentTierLocked()&(1<<leg.id) != 0
 	if !c.memory.reservePage(128, essential) {
 		if !essential || leg.prepaidFlights >= 16 {
 			return errMemoryLimit
@@ -583,6 +821,7 @@ func (c *mpCore) submitLocked(leg *mpLeg, segment stream.Segment, repair bool, n
 			pathEnd: pathSeq + uint64(segment.Length), sentAt: now,
 		})
 	}
+	leg.mirrorNext = max(leg.mirrorNext, segment.End())
 	segment.Buffer.Retain()
 	frame := wireFrame{typ: frameTypeData, seq: segment.Seq, pathSeq: pathSeq, generation: leg.path.Generation, data: segment.Data(), buffer: segment.Buffer, replay: repair}
 	leg.busy = true
@@ -622,7 +861,7 @@ func (c *mpCore) reinjectLocked(now time.Time) (bool, error) {
 // the last byte; frames still queued on a slower or still-starting path would
 // otherwise set the completion time. Whichever copy arrives first is used.
 func (c *mpCore) tailReinjectLocked(now time.Time) (bool, error) {
-	if c.mappingHead >= len(c.mappings) || !c.active.Load() || c.trafficSavingSecondaryLocked() != nil {
+	if c.mappingHead >= len(c.mappings) || !c.active.Load() {
 		return false, nil
 	}
 	if c.tx.Next < c.tx.WriteNext || !c.tx.HasFIN && c.writerBacklogged(now) {
@@ -639,7 +878,7 @@ func (c *mpCore) tailReinjectLocked(now time.Time) (bool, error) {
 			continue
 		}
 		length := mapping.end - max(mapping.seq, c.tx.Una)
-		fast := c.bestIdleLegLocked(slow, length)
+		fast := c.bestIdleLegLocked(slow, length, false)
 		if fast == nil {
 			return false, nil
 		}
@@ -654,7 +893,7 @@ func (c *mpCore) tailReinjectLocked(now time.Time) (bool, error) {
 		if err := c.submitLocked(fast, segment, true, now); err != nil {
 			return false, err
 		}
-		mapping.repairedAt = now
+		mapping.repaired(fast, now)
 		c.tailE.Add(1)
 		c.tailB.Add(uint64(segment.Length))
 		return true, nil
@@ -672,7 +911,7 @@ func (c *mpCore) repairDroppedLocked(now time.Time) (bool, error) {
 			c.repairQueue = c.repairQueue[1:]
 			continue
 		}
-		target := c.bestIdleLegLocked(nil, end-start)
+		target := c.bestIdleLegLocked(nil, end-start, false)
 		if target == nil {
 			return false, nil
 		}
@@ -777,15 +1016,17 @@ func (c *mpCore) repairTimeoutLocked() time.Duration {
 	return max(timeout, 200*time.Millisecond)
 }
 
-// bestIdleLegLocked returns the usable, idle leg with the earliest completion
-// time, excluding avoid.
-func (c *mpCore) bestIdleLegLocked(avoid *mpLeg, length uint64) *mpLeg {
+// bestIdleLegLocked returns the idle leg of the current tier with the
+// earliest completion time, excluding avoid. For a small flow it may be an
+// early-write leg still waiting for its hello response, unless ready.
+func (c *mpCore) bestIdleLegLocked(avoid *mpLeg, length uint64, ready bool) *mpLeg {
 	now := time.Now()
 	provisional, provisionalDelay := c.provisionalLocked()
 	var best *mpLeg
 	bestTime := math.Inf(1)
+	tier := c.currentTierLocked()
 	for _, leg := range c.availableLegs() {
-		if leg == avoid || leg.busy || !c.usableLeg(leg) || !leg.ready.Load() {
+		if leg == avoid || leg.busy || tier&(1<<leg.id) == 0 || !leg.ready.Load() && (ready || leg.readPreamble == nil || c.active.Load()) {
 			continue
 		}
 		if t := leg.path.CompletionTime(int(length), provisional, provisionalDelay, now); t < bestTime {
@@ -822,18 +1063,27 @@ func (c *mpCore) repairMappingsLocked(now time.Time) (bool, error) {
 		if pruned && !stale && now.Sub(mapping.sentAt) < owner.path.RTO(c.cfg.PathStallTimeoutMin) {
 			continue
 		}
-		target := c.preferredDataLeg()
-		if lost || stale {
-			// Repair on a different, healthy path whenever one exists.
-			if other := c.otherUsableLeg(mapping.path); other != nil {
-				target = other
+		// Repair on a different, healthy path whenever one exists. The
+		// mapping's leg itself took the data, so it must be ready: an
+		// early-write leg would hold the repair until its hello is
+		// answered, while another leg could take it now.
+		// A lost mapping's incarnation is gone: the leg now under its id
+		// is a new one and may carry it, which matters when it is the only
+		// leg of the tier.
+		var avoid *mpLeg
+		if stale {
+			avoid = owner
+		}
+		target := c.bestIdleLegLocked(avoid, mapping.end-max(mapping.seq, c.tx.Una), true)
+		if target == nil {
+			continue
+		}
+		// A repair or reinjection is given the timeout of the leg that took
+		// it to arrive, unless that leg is gone: its copy went with it.
+		if !mapping.repairedAt.IsZero() {
+			if copyLeg := c.getLeg(mapping.repairPath); copyLeg != nil && copyLeg.path.Generation == mapping.repairGen && now.Sub(mapping.repairedAt) < copyLeg.path.RTO(c.cfg.PathStallTimeoutMin) {
+				continue
 			}
-		}
-		if target == nil || target.busy || !target.ready.Load() || !c.usableLeg(target) {
-			continue
-		}
-		if !mapping.repairedAt.IsZero() && now.Sub(mapping.repairedAt) < target.path.RTO(c.cfg.PathStallTimeoutMin) {
-			continue
 		}
 		segment, ok := c.tx.Range(max(mapping.seq, c.tx.Una), int(mapping.end-max(mapping.seq, c.tx.Una)))
 		if !ok {
@@ -844,7 +1094,8 @@ func (c *mpCore) repairMappingsLocked(now time.Time) (bool, error) {
 		}
 		mapping.path, mapping.generation = target.id, target.path.Generation
 		mapping.pathEnd = target.path.Sent
-		mapping.sentAt, mapping.repairedAt = now, now
+		mapping.sentAt = now
+		mapping.repaired(target, now)
 		c.fallbackB.Add(uint64(segment.Length))
 		c.fallbackF.Add(1)
 		c.fallbackE.Add(1)
@@ -877,7 +1128,7 @@ func (c *mpCore) opportunisticLocked(now time.Time) (bool, error) {
 	if slow == nil || slow.path.Generation != head.generation {
 		return false, nil
 	}
-	fast := c.bestIdleLegLocked(slow, frame)
+	fast := c.bestIdleLegLocked(slow, frame, false)
 	if fast == nil || fast.path.SRTT == 0 || slow.path.SRTT == 0 {
 		return false, nil
 	}
@@ -916,7 +1167,7 @@ func (c *mpCore) opportunisticLocked(now time.Time) (bool, error) {
 		// stopped delivering, otherwise its propagation RTT. A lossy path's
 		// smoothed RTT includes its retransmission waits, and idling it that
 		// long would leave its capacity unused.
-		mapping.repairedAt = now
+		mapping.repaired(fast, now)
 		penalty := slow.path.SRTT
 		if !stuck && slow.path.MinimumRTT > 0 {
 			penalty = slow.path.MinimumRTT
@@ -930,45 +1181,144 @@ func (c *mpCore) opportunisticLocked(now time.Time) (bool, error) {
 	return false, nil
 }
 
-// Caller holds stateMu. Busy writers are healthy, and must not cause spillover.
-func (c *mpCore) trafficSavingSecondaryLocked() *mpLeg {
-	if !c.active.Load() || !c.cfg.Leg0TrafficSaving {
-		return nil
+// redundantLocked reports whether the flow is small: every leg of its tier
+// carries every byte. A flow below the small flow rate does not need
+// another path's capacity: a copy on it serves the flow better than
+// aggregation would.
+func (c *mpCore) redundantLocked() bool {
+	if c.cfg.SmallRate == 0 || c.active.Load() {
+		return false
 	}
-	leg := c.getLeg(1)
-	if leg == nil || !leg.ready.Load() || leg.path.Stale || (c.cfg.Recovery != nil && !c.cfg.Recovery.allows(1)) {
-		return nil
+	// Rate-limited, as a token bucket of redundantBurst refilled at the
+	// rate: once a flow sends faster for longer than the burst covers, it
+	// becomes bulk. A fast download thus leaves after about a burst, rather
+	// than after a sampling period in which it could have sent megabytes,
+	// every one copied; an idle connection saves no more than one burst for
+	// a later transfer.
+	now := time.Now()
+	if c.redundantAt.IsZero() {
+		c.redundantAt, c.redundantTokens, c.redundantNext = now, redundantBurst, c.tx.Next
 	}
-	return leg
+	c.redundantTokens = min(redundantBurst, c.redundantTokens+float64(c.cfg.SmallRate)*now.Sub(c.redundantAt).Seconds())
+	c.redundantTokens -= float64(c.tx.Next - c.redundantNext)
+	c.redundantAt, c.redundantNext = now, c.tx.Next
+	if c.redundantTokens < 0 {
+		c.enterBulk(activationInfo{Reason: activationReasonThroughput, ThresholdBytesPS: c.cfg.SmallRate})
+		return false
+	}
+	return true
 }
 
-func (c *mpCore) dataModeLocked() uint64 {
-	if leg := c.preferredDataLeg(); leg != nil && leg.id == 1 && (!c.active.Load() || c.getLeg(0) == nil || !c.usableLeg(c.getLeg(0))) {
-		return 5
+// redundantBurst is how much a rate-limited redundant flow may send beyond
+// its rate: a page's first responses fit.
+const redundantBurst = 256 << 10
+
+// mirrorLocked sends, on an idle ready leg, the oldest bytes not yet
+// acknowledged that this leg has not carried. Each leg thus streams the whole
+// unacknowledged queue in order and the receiver keeps the first copy; a slow
+// leg skips what was acknowledged meanwhile and never holds the others back.
+func (c *mpCore) mirrorLocked(now time.Time) (bool, error) {
+	tier := c.tierMaskLocked(false)
+	for _, leg := range c.availableLegs() {
+		// A joining early-write leg sends its hello with its first copy.
+		if leg.busy || tier&(1<<leg.id) == 0 || c.mirrorBackloggedLocked(leg) {
+			continue
+		}
+		start, end := c.mirrorRangeLocked(leg.id, max(leg.mirrorNext, c.tx.Una), c.tx.Next)
+		if start >= end {
+			continue
+		}
+		segment, ok := c.tx.Range(start, int(min(end-start, uint64(c.cfg.FrameSize))))
+		if !ok {
+			continue
+		}
+		if err := c.submitLocked(leg, segment, true, now); err != nil {
+			return false, err
+		}
+		c.mirrorE.Add(1)
+		c.mirrorB.Add(uint64(segment.Length))
+		c.legCounters[leg.id].copyBytes.Add(uint64(segment.Length))
+		return true, nil
 	}
-	if !c.active.Load() {
-		return 1
-	}
-	if !c.cfg.Leg0TrafficSaving {
-		return 2
-	}
-	if c.trafficSavingSecondaryLocked() != nil {
-		return 3
-	}
-	return 4
+	return false, nil
 }
+
+// mirrorQueueFloor and mirrorQueueRTTs bound how much of a small flow a leg
+// may hold that it has not delivered yet, as time at the leg's own delivery
+// rate: max(floor, RTTs × its minimum RTT).
+const (
+	mirrorQueueFloor = 250 * time.Millisecond
+	mirrorQueueRTTs  = 3
+)
+
+// mirrorBackloggedLocked reports whether a leg already holds more of the
+// flow than it delivers within its mirror queue bound. A copy only helps
+// while it can still arrive in time: a slow leg copying a faster small flow
+// (a 5 Mbit/s backup copying 20 Mbit/s) whose writes go into deep buffers
+// (the server's leg sockets, a TCP child's send buffer) would otherwise
+// queue seconds of copies the other legs deliver first, and when those legs
+// fail, the receiver waits for the stale copies before anything new
+// arrives. Such a leg takes no more copies until it catches up; its cursor
+// then resumes at the oldest unacknowledged byte. Caller holds stateMu.
+func (c *mpCore) mirrorBackloggedLocked(leg *mpLeg) bool {
+	outstanding := leg.path.Outstanding()
+	if outstanding == 0 {
+		return false
+	}
+	// Without a delivery sample there is nothing to judge by yet: a new
+	// session's fast leg must not be held back while its first frames are
+	// in flight.
+	rate := leg.path.Rate
+	if rate <= 0 {
+		return false
+	}
+	rtt := leg.path.MinimumRTT
+	if rtt == 0 {
+		rtt = leg.path.SRTT
+	}
+	limit := max(mirrorQueueFloor, mirrorQueueRTTs*rtt).Seconds()
+	// The delivery rate follows what the flow sends, so a fast leg carrying
+	// a slow flow may briefly look slow; its recent deliveries still arrive
+	// at its propagation delay. A leg holding stale copies shows both.
+	return float64(outstanding)/rate > limit && leg.path.ObservedDelay() > limit
+}
+
+// dataModeLocked is how the flow sends new data now: small (a copy on every
+// leg of its tier), bulk (aggregated over the legs carrying all flows), or
+// failover (a lower tier took over because no leg of the usual one is
+// usable). Caller holds stateMu.
+func (c *mpCore) dataModeLocked() uint64 {
+	bulk := c.active.Load()
+	tier := c.tierMaskLocked(bulk)
+	usual := legModeAll
+	for id := uint8(0); id < maxLegs; id++ {
+		if tier&(1<<id) != 0 && c.txMode(id) > usual && !(c.txMode(id) == legModeSmall && !bulk) {
+			usual = c.txMode(id)
+		}
+	}
+	switch {
+	case tier != 0 && usual != legModeAll:
+		return dataModeFailover
+	case bulk:
+		return dataModeBulk
+	default:
+		return dataModeSmall
+	}
+}
+
+const (
+	dataModeSmall    uint64 = 1
+	dataModeBulk     uint64 = 2
+	dataModeFailover uint64 = 3
+)
 
 func dataModeName(mode uint64) string {
 	switch mode {
-	case 1:
-		return "leg0"
-	case 2:
-		return "aggregate"
-	case 3:
-		return "leg1"
-	case 4:
-		return "leg0_fallback"
-	case 5:
+	case dataModeSmall:
+		return "small"
+	case dataModeBulk:
+		return "bulk"
+	case dataModeFailover:
 		return "failover"
 	default:
 		return "unknown"

@@ -57,8 +57,11 @@ func TestMultipathNormalTCPHalfClose(t *testing.T) {
 								in := opts.Inbounds[1].Options.(*option.MultipathInboundOptions)
 								out := opts.Outbounds[len(opts.Outbounds)-1].Options.(*option.MultipathOutboundOptions)
 								_ = in
-								out.Upload.AggregationEnabled = &agg
-								out.Download.AggregationEnabled = &agg
+								if !agg {
+									// leg1 stays attached but carries no flow:
+									// every flow is bulk and leg1 takes small ones only.
+									out.Legs[1].Upload, out.Legs[1].Download = "small", "small"
+								}
 								instance := startInstance(t, opts)
 								time.Sleep(50 * time.Millisecond)
 								d, found := instance.Outbound().Outbound("mp-out")

@@ -272,7 +272,7 @@ func TestCoreMemoryPressureKeepsBothLegs(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer core.Close()
-	core.activate(activationInfo{Reason: activationReasonBytes})
+	core.enterBulk(activationInfo{Reason: activationReasonQueue})
 
 	leg0Core, leg0Peer := net.Pipe()
 	defer leg0Peer.Close()
@@ -526,7 +526,7 @@ func TestPromptReaderWindowGrows(t *testing.T) {
 	now := time.Now()
 	// Another session holds most of the region, so the first window is small.
 	budget.access.Lock()
-	budget.windows.report("other", now.UnixNano(), budget.rxRegionLocked()/4*3-(1<<20), false)
+	budget.windows.report("other", monoNanos(now), budget.rxRegionLocked()/4*3-(1<<20), false)
 	budget.access.Unlock()
 	core.rx.Advertise(core.receiveTargetLocked(now))
 	first := core.rx.Limit - core.rx.ReadNext
@@ -712,5 +712,57 @@ func TestReceiveGrantChosenUnderBudgetLock(t *testing.T) {
 		if promised > whole {
 			t.Fatalf("round %d: concurrent first windows promised %d of a %d byte region", round, promised, whole)
 		}
+	}
+}
+
+// idleSessionFeedback counts the feedback frames an idle session sends in
+// two seconds beside idleSessions other idle sessions, on a node with 64 MiB
+// available, and reports whether it tells its peer it is full.
+func idleSessionFeedback(t *testing.T, idleSessions int) (uint64, bool) {
+	budget := newMemoryBudget(automaticMemoryLimit(64<<20), true)
+	cfg := coreConfig{FrameSize: 32 << 10, Memory: budget, SmallRate: 3 << 20}
+	policy := &recoveryPolicy{}
+	policy.mask.Store(3)
+	cfg.Recovery = policy
+	var idle []*mpCore
+	for i := 0; i < idleSessions; i++ {
+		core, _, err := newCoreWithError(context.Background(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idle = append(idle, core)
+	}
+	defer func() {
+		for _, core := range idle {
+			core.Close()
+		}
+	}()
+	peerCfg := cfg
+	peerCfg.Memory = nil
+	left, _ := newCore(context.Background(), peerCfg)
+	right, _ := newCore(context.Background(), cfg)
+	defer left.Close()
+	defer right.Close()
+	for id := uint8(0); id < 2; id++ {
+		a, b := net.Pipe()
+		connectTestLeg(t, left, right, id, a, b)
+	}
+	waitLegsReady(t, right, 0, 1)
+	time.Sleep(500 * time.Millisecond)
+	before := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load()
+	time.Sleep(2 * time.Second)
+	after := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load()
+	right.stateMu.Lock()
+	full := right.reportedFull
+	right.stateMu.Unlock()
+	return after - before, full
+}
+
+// An idle session on a node that other sessions' reservations left full
+// does not repeat its unchanged feedback.
+func TestIdleSessionsOnFullNodeStayQuiet(t *testing.T) {
+	frames, full := idleSessionFeedback(t, 100)
+	if !full || frames > 10 {
+		t.Fatalf("%d feedback frames in 2 s (reports full: %v)", frames, full)
 	}
 }

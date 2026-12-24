@@ -26,8 +26,8 @@ func waitForStatus(t *testing.T, check func() bool) {
 	}
 }
 
-func TestBeta8StatusPoliciesAndModes(t *testing.T) {
-	p := sessionPolicy{Upload: directionPolicy{}, Download: directionPolicy{AggregationEnabled: true, Leg0TrafficSaving: true, ActivationAfterBytes: 1}}
+func TestStatusPoliciesAndModes(t *testing.T) {
+	p := sessionPolicy{Upload: directionPolicy{FullMask: 1, SmallMask: 2, SmallBytesPS: 1 << 20}, Download: directionPolicy{FullMask: 2, SmallMask: 1, SmallBytesPS: 1 << 20}}
 	clientCfg, err := configForPolicy(newMemoryBudget(64<<20, false), 65536, p.Upload, p.Download)
 	if err != nil {
 		t.Fatal(err)
@@ -45,38 +45,35 @@ func TestBeta8StatusPoliciesAndModes(t *testing.T) {
 		a, b := net.Pipe()
 		connectTestLeg(t, left, right, id, a, b)
 	}
-	right.activate(activationInfo{Reason: activationReasonBytes})
+	right.enterBulk(activationInfo{Reason: activationReasonQueue})
 	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
-		tag: "beta8-status", aggregation: "10.66.67.1:39000", udpOutbound: "leg0", cfg: clientCfg, policy: p,
-		legTags: [2]string{"leg0", "leg1"}, legTypes: [2]string{"direct", "hysteria2"},
+		tag: "status", aggregation: "10.66.67.1:39000", cfg: clientCfg, policy: p,
+		legTags: [maxLegs]string{"leg0", "leg1"}, legTypes: [maxLegs]string{"direct", "hysteria2"},
 	})
-	status.addSession([16]byte{1}, "example.com:443", left, leg1PhaseReady)
+	status.addSession([16]byte{1}, "example.com:443", left)
 	waitForStatus(t, func() bool {
 		right.queueSenderStatus(time.Now(), true)
-		return left.peerSenderStatusSnapshot().status.DataMode == 3
+		return left.peerSenderStatusSnapshot().status.DataMode == dataModeBulk
 	})
 	now := time.Now()
 	doc := status.buildDocument(now)
-	// Activated, but leg1 has carried none of its data yet.
-	if doc.Node.Logical.DownloadStates["leg1"] != 1 || doc.Node.Logical.State != "preferred_only" {
-		t.Fatalf("idle activated session reported as active: %+v", doc.Node.Logical)
+	params := doc.Node.Parameters
+	if params.SmallFlowMbps != 8 || params.UploadSendBufferBytes != maxReplayBytes || params.DownloadReceiveWindowBytes != maxReorderBytes || *params.DownloadSendBufferBytes != maxReplayBytes || *params.UploadReceiveWindowBytes != maxReorderBytes {
+		t.Fatalf("incorrect parameters: %+v", params)
 	}
-	left.legCounters[1].rxBytes.Add(1 << 20)
-	doc = status.buildDocument(now.Add(time.Second))
-	u, d := doc.Node.Parameters.Upload, doc.Node.Parameters.Download
-	if u.AggregationEnabled || !d.Leg0TrafficSaving || *u.EffectiveSendBufferBytes != maxReplayBytes || *u.EffectiveReceiveWindowBytes != maxReorderBytes || *d.EffectiveSendBufferBytes != maxReplayBytes || *d.EffectiveReceiveWindowBytes != maxReorderBytes {
-		t.Fatalf("incorrect directional limits: %+v / %+v", u, d)
-	}
-	if doc.Node.Logical.UploadStates["leg0"] != 1 || doc.Node.Logical.DownloadStates["leg1"] != 1 || doc.Node.Logical.State != "traffic_saving" || doc.Node.Logical.RXAggregatingConnections != 0 {
+	if doc.Node.Logical.UploadStates["small"] != 1 || doc.Node.Logical.DownloadStates["bulk"] != 1 || doc.Node.Logical.State != "bulk" {
 		t.Fatalf("incorrect modes: %+v", doc.Node.Logical)
+	}
+	if doc.Node.Logical.RemoteSender.BulkEntries != 1 {
+		t.Fatalf("bulk transition missing: %+v", doc.Node.Logical)
 	}
 	encoded, err := json.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("STATUS %s", encoded)
-	doc = status.buildDocument(time.Now().Add(4 * time.Second))
-	if doc.Node.Logical.DownloadStates["unknown"] != 1 || doc.Node.Logical.DownloadStates["leg1"] != 0 {
+	doc = status.buildDocument(time.Now().Add(senderStatusFresh + time.Second))
+	if doc.Node.Logical.DownloadStates["unknown"] != 1 || doc.Node.Logical.DownloadStates["bulk"] != 0 {
 		t.Fatal("stale remote mode was treated as current")
 	}
 }
@@ -129,7 +126,6 @@ func TestCoreStatusCounters(t *testing.T) {
 
 func TestOutboundStatusDocument(t *testing.T) {
 	cfg := testCoreConfig()
-	cfg.ActivationAfterBytes = 1
 	cfg.Memory = newMemoryBudget(8<<20, true)
 	left, leftApp := newCore(context.Background(), cfg)
 	rightConfig := cfg
@@ -145,16 +141,14 @@ func TestOutboundStatusDocument(t *testing.T) {
 	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
 		tag:              "mp-out",
 		aggregation:      "10.0.0.1:39000",
-		udpOutbound:      "leg0",
 		handshakeTimeout: 10 * time.Second,
-		legTags:          [2]string{"leg0", "leg1"},
-		legTypes:         [2]string{"direct", "hysteria2"},
+		legTags:          [maxLegs]string{"leg0", "leg1"},
+		legTypes:         [maxLegs]string{"direct", "hysteria2"},
 		cfg:              cfg,
 	})
 	var id [16]byte
 	id[0] = 0x42
-	session := status.addSession(id, "1.1.1.1:443", left, leg1PhaseReady)
-	session.leg1Attempts.Store(1)
+	status.addSession(id, "1.1.1.1:443", left)
 	status.buildDocument(time.Now())
 
 	payload := bytes.Repeat([]byte("multipath-status"), 8192)
@@ -185,7 +179,7 @@ func TestOutboundStatusDocument(t *testing.T) {
 	})
 
 	document := status.buildDocument(time.Now().Add(time.Second))
-	if document.SchemaVersion != 5 {
+	if document.SchemaVersion != 6 {
 		t.Fatalf("unexpected status schema: %d", document.SchemaVersion)
 	}
 	if document.Node.Parameters.MemoryLimitBytes != 8<<20 || document.Node.Memory.LimitBytes != 8<<20 || !document.Node.Memory.Automatic {
@@ -209,9 +203,8 @@ func TestOutboundStatusDocument(t *testing.T) {
 	if document.Node.Legs[0].Cumulative.TXBytes+document.Node.Legs[1].Cumulative.TXBytes != uint64(len(payload)) {
 		t.Fatal("leg traffic does not add up to logical traffic")
 	}
-	topFlowCount := len(document.Node.Legs[0].TopFlows) + len(document.Node.Legs[1].TopFlows)
-	if topFlowCount == 0 {
-		t.Fatal("active flow missing from leg Top 10")
+	if len(document.Node.Logical.TopFlows) != 1 {
+		t.Fatal("active flow missing from Top 10")
 	}
 }
 
@@ -241,13 +234,13 @@ func TestWriteStatusDocument(t *testing.T) {
 func TestOutboundStatusPreservesClosedSessionCounters(t *testing.T) {
 	core, appConn := newCore(context.Background(), testCoreConfig())
 	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
-		legTags: [2]string{"leg0", "leg1"},
-		cfg:     testCoreConfig(),
+		legTags:  [maxLegs]string{"leg0", "leg1"},
+		cfg:      testCoreConfig(),
+		attempts: func(int) uint64 { return 3 },
 	})
 	var id [16]byte
 	id[0] = 1
-	session := status.addSession(id, "1.1.1.1:443", core, leg1PhaseReady)
-	session.leg1Attempts.Store(3)
+	status.addSession(id, "1.1.1.1:443", core)
 	core.legCounters[1].joins.Store(2)
 	if err := appConn.Close(); err != nil {
 		t.Fatal(err)
@@ -271,7 +264,7 @@ func TestOutboundStatusWriterLifecycle(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "multipath", "status.json")
 	status := newOutboundStatus(path, outboundStatusConfig{
 		tag:     "mp-out",
-		legTags: [2]string{"leg0", "leg1"},
+		legTags: [maxLegs]string{"leg0", "leg1"},
 		cfg:     testCoreConfig(),
 	})
 	errors := make(chan error, 1)
@@ -295,18 +288,17 @@ func TestOutboundStatusWriterLifecycle(t *testing.T) {
 
 func TestOutboundStatusCountsAttachmentsWithoutTXActivation(t *testing.T) {
 	cfg := testCoreConfig()
-	cfg.AggregationEnabled = false
+	cfg.FullMask, cfg.SmallRate = 1, 1<<20
 	left, _ := newCore(context.Background(), cfg)
 	right, _ := newCore(context.Background(), cfg)
 	defer left.Close()
 	defer right.Close()
 	status := newOutboundStatus("", outboundStatusConfig{cfg: cfg})
-	session := status.addSession([16]byte{1}, "example.org:443", left, leg1PhaseReady)
+	status.addSession([16]byte{1}, "example.org:443", left)
 	primaryLeft, primaryRight := net.Pipe()
 	connectTestLeg(t, left, right, 0, primaryLeft, primaryRight)
 	secondaryLeft, secondaryRight := net.Pipe()
 	connectTestLeg(t, left, right, 1, secondaryLeft, secondaryRight)
-	session.leg1Attempts.Store(1)
 	document := status.buildDocument(time.Now())
 	if left.active.Load() || document.Node.Legs[0].JoinCount != 1 || document.Node.Legs[1].JoinCount != 1 {
 		t.Fatalf("attachments must not depend on local TX activation: %+v", document.Node.Legs)
@@ -333,9 +325,8 @@ func TestOutboundStatusCountsAttachmentsWithoutTXActivation(t *testing.T) {
 	})
 	secondaryLeft, secondaryRight = net.Pipe()
 	connectTestLeg(t, left, right, 1, secondaryLeft, secondaryRight)
-	session.leg1Attempts.Add(1)
 	document = status.buildDocument(time.Now())
-	if document.Node.Legs[1].JoinCount != 2 || document.Node.Legs[1].AttemptCount != 2 || left.active.Load() {
+	if document.Node.Legs[1].JoinCount != 2 || left.active.Load() {
 		t.Fatalf("reattachment was not counted independently: %+v", document.Node.Legs[1])
 	}
 	left.Close()
@@ -355,8 +346,8 @@ func TestOutboundStatusRemoteFailuresRemainCumulative(t *testing.T) {
 	core, _ := newCore(context.Background(), cfg)
 	defer core.Close()
 	status := newOutboundStatus("", outboundStatusConfig{cfg: cfg})
-	status.addSession([16]byte{1}, "example.org:443", core, leg1PhaseReady)
-	core.handlePeerSenderStatus(senderStatus{Sequence: 1, LegFailures: [2]uint64{2, 3}}, time.Now())
+	status.addSession([16]byte{1}, "example.org:443", core)
+	core.handlePeerSenderStatus(senderStatus{Sequence: 1, LegFailures: [maxLegs]uint64{2, 3}}, time.Now())
 	for range 2 {
 		document := status.buildDocument(time.Now())
 		if document.Node.Legs[0].RemoteFailureCount != 2 || document.Node.Legs[1].RemoteFailureCount != 3 {
@@ -375,8 +366,8 @@ func TestOutboundStatusRemoteFailuresRemainCumulative(t *testing.T) {
 	}
 	other, _ := newCore(context.Background(), cfg)
 	defer other.Close()
-	status.addSession([16]byte{2}, "example.org:443", other, leg1PhaseReady)
-	other.handlePeerSenderStatus(senderStatus{Sequence: 1, LegFailures: [2]uint64{1, 4}}, time.Now())
+	status.addSession([16]byte{2}, "example.org:443", other)
+	other.handlePeerSenderStatus(senderStatus{Sequence: 1, LegFailures: [maxLegs]uint64{1, 4}}, time.Now())
 	document = status.buildDocument(time.Now())
 	if document.Node.Legs[0].RemoteFailureCount != 3 || document.Node.Legs[1].RemoteFailureCount != 7 {
 		t.Fatalf("active and closed remote failures were not summed: %+v", document.Node.Legs)
@@ -387,21 +378,21 @@ func TestOutboundStatusDoesNotCountFailedLegAsCarrying(t *testing.T) {
 	core, appConn := newCore(context.Background(), testCoreConfig())
 	defer appConn.Close()
 	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
-		legTags: [2]string{"leg0", "leg1"},
+		legTags: [maxLegs]string{"leg0", "leg1"},
 		cfg:     testCoreConfig(),
 	})
 	var id [16]byte
-	status.addSession(id, "1.1.1.1:443", core, leg1PhaseRetrying)
+	status.addSession(id, "1.1.1.1:443", core)
 	now := time.Now()
 	status.buildDocument(now)
 	core.legCounters[1].txBytes.Add(1024)
 
 	document := status.buildDocument(now.Add(time.Second))
 	leg1 := document.Node.Legs[1]
-	if leg1.Connections != 0 || leg1.CarryingConnections != 0 || leg1.StandbyConnections != 0 {
+	if leg1.Connections != 0 || leg1.CarryingConnections != 0 {
 		t.Fatalf("failed leg reported impossible connection counts: %+v", leg1)
 	}
-	if len(leg1.TopFlows) != 1 {
+	if flows := document.Node.Logical.TopFlows; len(flows) != 1 || flows[0].Legs[1].TXBytesPS == 0 || flows[0].LegsPresent[1] {
 		t.Fatal("failed leg's traffic from the latest sample should remain visible")
 	}
 }
@@ -410,13 +401,12 @@ func TestOutboundStatusErrorDetails(t *testing.T) {
 	core, appConn := newCore(context.Background(), testCoreConfig())
 	defer appConn.Close()
 	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
-		legTags: [2]string{"leg0", "leg1"},
+		legTags: [maxLegs]string{"leg0", "leg1"},
 		cfg:     testCoreConfig(),
 	})
 	var id [16]byte
 	copy(id[:], []byte{0x12, 0x34, 0x56, 0x78})
-	session := status.addSession(id, "1.1.1.1:443", core, leg1PhaseRetrying)
-	session.leg1Attempts.Store(3)
+	session := status.addSession(id, "1.1.1.1:443", core)
 	err := &helloRejectedError{reason: helloRejectSessionUnavailable}
 	session.recordLegError(1, "secondary_handshake", err)
 	session.recordLegError(1, "secondary_handshake", err)
@@ -435,7 +425,7 @@ func TestOutboundStatusErrorDetails(t *testing.T) {
 	if leg.LastErrorDestination != "1.1.1.1:443" || leg.LastErrorSessionID != "12345678" {
 		t.Fatalf("unexpected error context: %+v", leg)
 	}
-	if leg.LastErrorAttempt != 3 || leg.ErrorCount != 2 {
+	if leg.ErrorCount != 2 {
 		t.Fatalf("unexpected error counters: %+v", leg)
 	}
 }
@@ -466,11 +456,10 @@ func TestClassifyStatusError(t *testing.T) {
 	}
 }
 
-func TestOutboundStatusIncludesUDPInLogicalAndSelectedLeg(t *testing.T) {
+func TestOutboundStatusIncludesUDPInLogical(t *testing.T) {
 	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
-		udpOutbound: "leg1",
-		legTags:     [2]string{"leg0", "leg1"},
-		cfg:         testCoreConfig(),
+		legTags: [maxLegs]string{"leg0", "leg1"},
+		cfg:     testCoreConfig(),
 	})
 	now := time.Now()
 	status.buildDocument(now)
@@ -485,66 +474,65 @@ func TestOutboundStatusIncludesUDPInLogicalAndSelectedLeg(t *testing.T) {
 	if logical.Cumulative.TXBytes != 1500 || logical.Cumulative.RXBytes != 3000 {
 		t.Fatalf("unexpected logical UDP cumulative traffic: %+v", logical.Cumulative)
 	}
-	leg0, leg1 := document.Node.Legs[0], document.Node.Legs[1]
-	if leg0.UDPSelected || leg0.Cumulative.TXBytes+leg0.Cumulative.RXBytes != 0 {
-		t.Fatalf("UDP traffic was attributed to leg0: %+v", leg0)
+	if logical.State != "small" {
+		t.Fatalf("UDP activity did not update the state: %s", logical.State)
 	}
-	if !leg1.UDPSelected || leg1.UDPCurrent != logical.Current || leg1.UDPCumulative != logical.Cumulative {
-		t.Fatalf("UDP traffic missing from selected leg: %+v", leg1)
-	}
-	if leg1.Current != logical.Current || leg1.Cumulative != logical.Cumulative {
-		t.Fatalf("UDP traffic missing from leg totals: %+v", leg1)
-	}
-	if logical.State != "preferred_only" || leg1.State != "carrying" {
-		t.Fatalf("UDP activity did not update states: logical=%s leg1=%s", logical.State, leg1.State)
+	status.countRecoveryUDP(1, false, 700, true)
+	if status.udpSnapshot().TXBytes != 1500 || status.udpLegCounters[1].copyTX.Load() != 700 || status.udpLegCounters[1].txBytes.Load() != 700 {
+		t.Fatal("a UDP duplicate counts on its leg only")
 	}
 }
 
-func TestUDPConnectionCounters(t *testing.T) {
-	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{})
-	outbound := &Outbound{status: status}
-	rawConn, peerConn := net.Pipe()
-	defer rawConn.Close()
-	defer peerConn.Close()
-	conn := outbound.trackUDPConnection(rawConn)
+func TestOutboundStatusCountsLegDataAndWire(t *testing.T) {
+	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
+		legTags: [maxLegs]string{"leg0", "leg1"},
+		cfg:     testCoreConfig(),
+	})
+	now := time.Now()
+	status.buildDocument(now)
 
-	upload := []byte("udp-upload")
-	uploadDone := make(chan error, 1)
+	// Every byte through a counted child connection is wire traffic.
+	a, b := net.Pipe()
+	defer b.Close()
+	conn := status.countLeg(1, a)
+	defer conn.Close()
 	go func() {
-		_, err := conn.Write(upload)
-		uploadDone <- err
+		buffer := make([]byte, 100)
+		_, _ = io.ReadFull(b, buffer)
+		_, _ = b.Write(make([]byte, 40))
 	}()
-	receivedUpload := make([]byte, len(upload))
-	if _, err := io.ReadFull(peerConn, receivedUpload); err != nil {
+	if _, err := conn.Write(make([]byte, 100)); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-uploadDone; err != nil {
+	if _, err := io.ReadFull(conn, make([]byte, 40)); err != nil {
 		t.Fatal(err)
 	}
+	if upstream, ok := conn.(interface{ Upstream() any }); !ok || upstream.Upstream() != a {
+		t.Fatal("the counted connection hides its child")
+	}
+	// TCP data sent as datagrams is application data of the leg.
+	status.countDatagramData(1, false, 1000)
+	status.countDatagramData(1, true, 3000)
 
-	download := []byte("udp-download")
-	downloadDone := make(chan error, 1)
-	go func() {
-		_, err := peerConn.Write(download)
-		downloadDone <- err
-	}()
-	receivedDownload := make([]byte, len(download))
-	if _, err := io.ReadFull(conn, receivedDownload); err != nil {
-		t.Fatal(err)
+	document := status.buildDocument(now.Add(time.Second))
+	leg := document.Node.Legs[1]
+	if leg.WireCumulative != (statusTraffic{TXBytes: 100, RXBytes: 40}) {
+		t.Fatalf("unexpected wire traffic: %+v", leg.WireCumulative)
 	}
-	if err := <-downloadDone; err != nil {
-		t.Fatal(err)
+	if leg.Cumulative != (statusTraffic{TXBytes: 1000, RXBytes: 3000}) || leg.Current.TXBytesPS != 1000 || leg.Current.RXBytesPS != 3000 {
+		t.Fatalf("datagram data missing from the leg's data: %+v %+v", leg.Cumulative, leg.Current)
 	}
-
-	counters := status.udpSnapshot()
-	if counters.TXBytes != uint64(len(upload)) || counters.RXBytes != uint64(len(download)) {
-		t.Fatalf("unexpected UDP connection counters: %+v", counters)
+	if other := document.Node.Legs[0]; other.WireCumulative != (statusTraffic{}) || other.Cumulative != (statusTraffic{}) {
+		t.Fatalf("traffic counted on the wrong leg: %+v", other)
+	}
+	if status.countLeg(maxLegs, a) != a || (*outboundStatus)(nil).countLeg(0, a) != a {
+		t.Fatal("countLeg wraps without a status or leg")
 	}
 }
 
 func TestConnectionCoreConfigAttributesPreferredFailureToLeg0(t *testing.T) {
 	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{
-		legTags: [2]string{"leg0", "leg1"},
+		legTags: [maxLegs]string{"leg0", "leg1"},
 		cfg:     testCoreConfig(),
 	})
 	outbound := &Outbound{status: status}
@@ -565,15 +553,15 @@ func TestConnectionCoreConfigAttributesPreferredFailureToLeg0(t *testing.T) {
 func TestSenderStatusCodecRoundTrip(t *testing.T) {
 	status := senderStatus{
 		DataMode: 3, SendBufferLimit: 1, ReceiveWindowLimit: 2,
-		LegDeliveryRate: [2]uint64{3, 4}, LegDeliveryRTT: [2]uint64{5, 6}, LegMinimumRTT: [2]uint64{7, 8},
-		LegPipeline: [2]uint64{9, 10}, LegOutstanding: [2]uint64{11, 12},
+		LegDeliveryRate: [maxLegs]uint64{3, 4}, LegDeliveryRTT: [maxLegs]uint64{5, 6}, LegMinimumRTT: [maxLegs]uint64{7, 8},
+		LegPipeline: [maxLegs]uint64{9, 10}, LegOutstanding: [maxLegs]uint64{11, 12},
 		UnsentLimit: 13, HistoryLimit: 14, OpportunisticEvents: 15, TailEvents: 16, TailBytes: 17,
-		Sequence: 18, Flags: senderStatusFlagActive | senderStatusFlagLeg1Present, LogicalTX: 19,
-		LegTX: [2]uint64{20, 21}, LegTXFrames: [2]uint64{22, 23}, LegBacklog: [2]uint64{24, 25},
-		LegWriting: [2]uint64{26, 27}, LegWriteBlockedNanos: [2]uint64{28, 29}, LegPeakBacklog: [2]uint64{30, 31},
+		Sequence: 18, Flags: senderStatusFlagActive | senderStatusFlagLeg1Present, LogicalTX: 19, LegCopyTX: [maxLegs]uint64{46, 47}, BulkEntries: 48, BulkExits: 49,
+		LegTX: [maxLegs]uint64{20, 21}, LegTXFrames: [maxLegs]uint64{22, 23}, LegBacklog: [maxLegs]uint64{24, 25},
+		LegWriting: [maxLegs]uint64{26, 27}, LegWriteBlockedNanos: [maxLegs]uint64{28, 29}, LegPeakBacklog: [maxLegs]uint64{30, 31},
 		SendBufferBytes: 32, ReplayPeakBytes: 33, FallbackBytes: 34, FallbackFrames: 35, FallbackEvents: 36,
 		ReplayTimeouts: 37, BackpressureEvents: 38, BackpressureNanos: 39, MemoryUsed: 40, MemoryPeakUsed: 41,
-		MemoryPressureEvents: 42, MemoryBackpressureEvents: 43, LegFailures: [2]uint64{44, 45},
+		MemoryPressureEvents: 42, MemoryBackpressureEvents: 43, LegFailures: [maxLegs]uint64{44, 45},
 		LastFailureLeg: 1, LastFailureStage: 2,
 	}
 	a, b := net.Pipe()
@@ -592,47 +580,6 @@ func TestSenderStatusCodecRoundTrip(t *testing.T) {
 	}
 }
 
-// Activation is never undone, so an activated session that went quiet keeps
-// its mode; the node stops reporting aggregation once leg1 has carried none
-// of its data for a few seconds.
-func TestStatusAggregatingFollowsLeg1Data(t *testing.T) {
-	cfg := testCoreConfig()
-	cfg.Memory = newMemoryBudget(64<<20, false)
-	left, _ := newCore(context.Background(), cfg)
-	right, _ := newCore(context.Background(), cfg)
-	defer left.Close()
-	defer right.Close()
-	for id := uint8(0); id < 2; id++ {
-		a, b := net.Pipe()
-		connectTestLeg(t, left, right, id, a, b)
-	}
-	left.activate(activationInfo{Reason: activationReasonBytes})
-	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{cfg: cfg})
-	status.addSession([16]byte{1}, "example.com:443", left, leg1PhaseReady)
-	now := time.Now()
-	state := func(at time.Duration) string {
-		t.Helper()
-		doc := status.buildDocument(now.Add(at))
-		if doc.Node.Logical.UploadStates["aggregate"] != 1 || doc.Node.Logical.TXAggregatingConnections != 1 {
-			t.Fatalf("activated session lost its mode: %+v", doc.Node.Logical)
-		}
-		return doc.Node.Logical.State
-	}
-	if got := state(0); got != "preferred_only" {
-		t.Fatalf("activated session without leg1 data reported %s", got)
-	}
-	left.legCounters[1].txBytes.Add(1 << 20)
-	if got := state(time.Second); got != "aggregating" {
-		t.Fatalf("leg1 carrying data reported %s", got)
-	}
-	if got := state(2 * time.Second); got != "aggregating" {
-		t.Fatalf("a one-second pause reported %s", got)
-	}
-	if got := state(5 * time.Second); got != "preferred_only" {
-		t.Fatalf("quiet leg1 still reported %s", got)
-	}
-}
-
 // A connection keeps its delivery estimate while idle. The node's remote
 // scheduler estimate sums only connections sending on the leg, not the stale
 // estimates of idle keep-alive connections.
@@ -641,15 +588,15 @@ func TestRemoteDeliveryEstimateCountsSendingConnections(t *testing.T) {
 	now := time.Now()
 	report := func(core *mpCore, sequence uint64, at time.Duration, tx, outstanding, rate uint64, rtt time.Duration) {
 		core.handlePeerSenderStatus(senderStatus{
-			Sequence: sequence, LegTX: [2]uint64{tx, tx}, LegOutstanding: [2]uint64{outstanding, outstanding},
-			LegDeliveryRate: [2]uint64{rate, rate}, LegDeliveryRTT: [2]uint64{uint64(rtt), uint64(rtt)}, LegMinimumRTT: [2]uint64{uint64(rtt), uint64(rtt)},
+			Sequence: sequence, LegTX: [maxLegs]uint64{tx, tx}, LegOutstanding: [maxLegs]uint64{outstanding, outstanding},
+			LegDeliveryRate: [maxLegs]uint64{rate, rate}, LegDeliveryRTT: [maxLegs]uint64{uint64(rtt), uint64(rtt)}, LegMinimumRTT: [maxLegs]uint64{uint64(rtt), uint64(rtt)},
 		}, now.Add(at))
 	}
 	sessions := make([]*mpCore, 3)
 	for index := range sessions {
 		core, appConn := newCore(context.Background(), testCoreConfig())
 		t.Cleanup(func() { appConn.Close(); core.Close() })
-		status.addSession([16]byte{byte(index + 1)}, "example.com:443", core, leg1PhaseReady)
+		status.addSession([16]byte{byte(index + 1)}, "example.com:443", core)
 		sessions[index] = core
 	}
 	// Sending: its bytes advanced a second ago.
@@ -672,7 +619,7 @@ func TestRemoteDeliveryEstimateCountsSendingConnections(t *testing.T) {
 // endpoint caused arrive constantly from short connections; they are counted
 // (endpoint ones are not) but never replace a visible event.
 func TestLegErrorKeepsVisibleEvent(t *testing.T) {
-	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{legTags: [2]string{"leg0", "leg1"}, cfg: testCoreConfig()})
+	status := newOutboundStatus(filepath.Join(t.TempDir(), "status.json"), outboundStatusConfig{legTags: [maxLegs]string{"leg0", "leg1"}, cfg: testCoreConfig()})
 	now := time.Now()
 	record := func(at time.Duration, err error) {
 		status.recordLegError(1, "secondary_handshake", "example.com:443", "1", 0, err, now.Add(at))
@@ -693,5 +640,25 @@ func TestLegErrorKeepsVisibleEvent(t *testing.T) {
 	record(4*time.Second, errors.New("invalid multipath data mapping"))
 	if got := leg(); got.LastError != "invalid multipath data mapping" || got.ErrorCount != 3 {
 		t.Fatalf("a newer visible event did not replace the old one: %+v", got)
+	}
+}
+
+// A sender status carries every leg with data, and
+// stays short when only two legs have any.
+func TestSenderStatusCodecCarriesExtraLegs(t *testing.T) {
+	for _, legs := range []int{2, maxLegs} {
+		var status senderStatus
+		status.Sequence = 7
+		for id := 0; id < legs; id++ {
+			status.LegTX[id], status.LegOutstanding[id], status.LegFailures[id] = uint64(100+id), uint64(10+id), uint64(id+1)
+		}
+		encoded := encodeSenderStatus(status)
+		if len(encoded) != senderStatusSize(legs) {
+			t.Fatalf("legs=%d: %d bytes, want %d", legs, len(encoded), senderStatusSize(legs))
+		}
+		got, err := decodeSenderStatus(encoded)
+		if err != nil || got != status {
+			t.Fatalf("legs=%d: round trip %v\n got %+v\nwant %+v", legs, err, got, status)
+		}
 	}
 }

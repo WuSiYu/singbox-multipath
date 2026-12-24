@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -41,8 +42,12 @@ func startInstance(t *testing.T, options option.Options) *box.Box {
 			Level: "trace",
 		}
 	} else {
+		level := "warning"
+		if env := os.Getenv("SB_TEST_LOG"); env != "" {
+			level = env // e.g. debug, to diagnose a rare failure
+		}
 		options.Log = &option.LogOptions{
-			Level: "warning",
+			Level: level,
 		}
 	}
 	ctx, cancel := context.WithCancel(globalCtx)
