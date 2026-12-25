@@ -353,6 +353,27 @@ func (c *mpCore) fastestLegLocked(legs byte) int {
 	return fastest
 }
 
+// bestDatagramFeedbackLegLocked chooses the primary leg among legs for
+// 5 ms datagram feedback: the fastest leg that is neither datagram-suspect
+// nor stream-stalled, falling back to fastestLegLocked when all are.
+// Caller holds stateMu.
+func (c *mpCore) bestDatagramFeedbackLegLocked(legs byte) int {
+	var clean byte
+	for id := uint8(0); id < maxLegs; id++ {
+		if legs&(1<<id) == 0 || c.dgSuspect[id] {
+			continue
+		}
+		if leg := c.getLeg(id); leg != nil && leg.path.Stale {
+			continue
+		}
+		clean |= 1 << id
+	}
+	if clean != 0 {
+		return c.fastestLegLocked(clean)
+	}
+	return c.fastestLegLocked(legs)
+}
+
 // runDatagramTimersLocked applies the loss delay and the probe timeout as
 // of now. Caller holds stateMu.
 func (c *mpCore) runDatagramTimersLocked(now time.Time) {

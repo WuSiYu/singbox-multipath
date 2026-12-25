@@ -662,3 +662,92 @@ func TestSenderStatusCodecCarriesExtraLegs(t *testing.T) {
 		}
 	}
 }
+
+func TestInboundDirtySenderStatusAndTopFlows(t *testing.T) {
+	budget := newMemoryBudget(64<<20, false)
+	in := &Inbound{
+		cfg:        coreConfig{Memory: budget},
+		sessions:   make(map[[16]byte]*serverSession),
+		statusWake: make(chan struct{}, 1),
+	}
+	makePair := func(key byte) (*mpCore, *mpCore) {
+		clientCfg := testCoreConfig()
+		clientCfg.Memory = budget
+		serverCfg := testCoreConfig()
+		serverCfg.Memory = budget
+		serverCfg.SendStatus = true
+		serverCfg.OnStatusEvent = in.wakeSenderStatus
+		left, leftApp := newCore(context.Background(), clientCfg)
+		right, rightApp := newCore(context.Background(), serverCfg)
+		t.Cleanup(func() {
+			leftApp.Close()
+			rightApp.Close()
+			left.Close()
+			right.Close()
+		})
+		for id := uint8(0); id < 2; id++ {
+			a, b := net.Pipe()
+			connectTestLeg(t, left, right, id, a, b)
+		}
+		var sid [16]byte
+		sid[0] = key
+		in.sessions[sid] = &serverSession{id: sid, core: right, appConn: rightApp, requestStatus: true}
+		return left, right
+	}
+
+	c1, s1 := makePair(1)
+	c2, _ := makePair(2)
+	now := time.Now()
+	in.sendSenderStatus(now, false)
+	waitForStatus(t, func() bool {
+		return c1.peerSenderStatusSnapshot().status.Sequence == 1 && c2.peerSenderStatusSnapshot().status.Sequence == 1
+	})
+
+	// Failing a leg on s1 marks only s1 dirty; dirty-only push leaves s2 quiet.
+	s1.legFailed(s1.getLeg(1), legFailureReadData, io.ErrUnexpectedEOF)
+	in.sendSenderStatus(now.Add(100*time.Millisecond), true)
+	waitForStatus(t, func() bool {
+		return c1.peerSenderStatusSnapshot().status.Sequence == 2
+	})
+	if got := c1.peerSenderStatusSnapshot().status; got.LegFailures[1] != 1 {
+		t.Fatalf("dirty session failure count missing: %+v", got)
+	}
+	if seq := c2.peerSenderStatusSnapshot().status.Sequence; seq != 1 {
+		t.Fatalf("unrelated idle session received forced SenderStatus: seq=%d", seq)
+	}
+
+	// Outbound status computes pipeline details for the Top 10 active flows.
+	status := newOutboundStatus("", outboundStatusConfig{
+		legTags: [maxLegs]string{"leg0", "leg1"},
+		cfg:     coreConfig{Memory: budget, FrameSize: 16384, SendBufferBytes: maxReplayBytes, ReceiveWindowBytes: maxReorderBytes},
+	})
+	for idx := range statusTopFlowCount + 4 {
+		cfg := testCoreConfig()
+		cfg.Memory = budget
+		core, app := newCore(context.Background(), cfg)
+		t.Cleanup(func() { app.Close(); core.Close() })
+		var sid [16]byte
+		sid[0] = byte(idx + 10)
+		status.addSession(sid, "example.com:443", core)
+	}
+	status.buildDocument(now)
+	status.access.Lock()
+	for _, sess := range status.sessions {
+		rate := uint64(sess.id[1]+1) * 4096
+		sess.core.ingressBytes.Add(rate)
+		sess.core.legCounters[0].txBytes.Add(rate)
+	}
+	status.access.Unlock()
+	doc := status.buildDocument(now.Add(time.Second))
+	if len(doc.Node.Logical.TopFlows) != statusTopFlowCount {
+		t.Fatalf("TopFlows = %d, want %d", len(doc.Node.Logical.TopFlows), statusTopFlowCount)
+	}
+	for idx, flow := range doc.Node.Logical.TopFlows {
+		if flow.Send.HistoryLimitBytes == 0 || flow.Receive.WindowBytes == 0 {
+			t.Fatalf("TopFlows[%d] pipeline not populated: send=%+v recv=%+v", idx, flow.Send, flow.Receive)
+		}
+		if idx > 0 && flowLegRate(doc.Node.Logical.TopFlows[idx-1]) < flowLegRate(flow) {
+			t.Fatal("TopFlows not sorted descending by leg rate")
+		}
+	}
+}

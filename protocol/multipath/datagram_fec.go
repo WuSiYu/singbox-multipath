@@ -235,20 +235,44 @@ func (c *mpCore) sendBatch(d pendingDatagram) (failed []datagramDrop) {
 }
 
 // fecBatch is a batch being received: copies of its shards until it is
-// complete or decoded.
+// complete or decoded. Buffers come from the node's memoryBudget (other)
+// at datagramPayload capacity so they share one cache size class.
 type fecBatch struct {
 	length, size, k int
 	shards          [][]byte // data shards, then parity shards by index
+	buffers         [][]byte // backing buffers charged to c.memory (other)
 	have, data      int
 	at              time.Time
+}
+
+func (c *mpCore) deleteFECBatchLocked(base uint64) {
+	b := c.fecBatches[base]
+	if b == nil {
+		return
+	}
+	delete(c.fecBatches, base)
+	for _, buf := range b.buffers {
+		c.memory.releaseOther(buf)
+	}
+	b.buffers = nil
+}
+
+func (c *mpCore) clearFECBatchesLocked() {
+	for base := range c.fecBatches {
+		c.deleteFECBatchLocked(base)
+	}
+	c.fecBatches = nil
 }
 
 // fecReceiveLocked keeps a shard of the batch starting at base and decodes
 // the batch once k shards arrived; the data pieces it recovers are
 // inserted. Caller holds stateMu.
 func (c *mpCore) fecReceiveLocked(base uint64, length, index int, parity bool, shard []byte, now time.Time) {
+	if c.isDone() || c.rxClosed {
+		return
+	}
 	size, k := batchGeometry(length)
-	if base+uint64(length) <= c.rx.Next {
+	if size <= 0 || size > datagramPayload || base+uint64(length) <= c.rx.Next {
 		return
 	}
 	b := c.fecBatches[base]
@@ -273,15 +297,24 @@ func (c *mpCore) fecReceiveLocked(base uint64, length, index int, parity bool, s
 	if b.shards[slot] != nil {
 		return
 	}
-	stored := make([]byte, size)
-	copy(stored, shard)
+	raw := c.memory.tryAcquireOther(datagramPayload)
+	if raw == nil {
+		if b.have == 0 {
+			delete(c.fecBatches, base)
+		}
+		return
+	}
+	b.buffers = append(b.buffers, raw)
+	stored := raw[:size]
+	n := copy(stored, shard)
+	clear(stored[n:])
 	b.shards[slot] = stored
 	b.have++
 	if !parity {
 		b.data++
 	}
 	if b.data == k {
-		delete(c.fecBatches, base)
+		c.deleteFECBatchLocked(base)
 		return
 	}
 	if b.have < k {
@@ -294,16 +327,15 @@ func (c *mpCore) fecReceiveLocked(base uint64, length, index int, parity bool, s
 		}
 	}
 	enc, err := fecEncoder(k, len(b.shards)-k)
-	delete(c.fecBatches, base)
-	if err != nil || enc.reconstructData(b.shards) != nil {
-		return
-	}
-	for _, i := range missing {
-		piece := b.shards[i][:min(size, length-i*size)]
-		if accepted, err := c.rx.Insert(base+uint64(i*size), piece); err == nil {
-			c.datagramDecodedB.Add(uint64(accepted))
+	if err == nil && enc.reconstructData(b.shards) == nil {
+		for _, i := range missing {
+			piece := b.shards[i][:min(size, length-i*size)]
+			if accepted, err := c.rx.Insert(base+uint64(i*size), piece); err == nil {
+				c.datagramDecodedB.Add(uint64(accepted))
+			}
 		}
 	}
+	c.deleteFECBatchLocked(base)
 }
 
 // expireBatchesLocked drops batches already delivered or too old, and the
@@ -313,7 +345,7 @@ func (c *mpCore) expireBatchesLocked(now time.Time) {
 	var oldestAt time.Time
 	for base, b := range c.fecBatches {
 		if base+uint64(b.length) <= c.rx.Next || now.Sub(b.at) >= fecBatchAge {
-			delete(c.fecBatches, base)
+			c.deleteFECBatchLocked(base)
 			continue
 		}
 		if oldestAt.IsZero() || b.at.Before(oldestAt) {
@@ -321,6 +353,6 @@ func (c *mpCore) expireBatchesLocked(now time.Time) {
 		}
 	}
 	if len(c.fecBatches) >= fecBatchLimit {
-		delete(c.fecBatches, oldest)
+		c.deleteFECBatchLocked(oldest)
 	}
 }

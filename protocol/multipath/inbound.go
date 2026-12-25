@@ -39,6 +39,9 @@ type serverSession struct {
 	// tombstone (Inbound.access): the closed-session record reserved at
 	// admission, so that the ID is remembered even when memory is short.
 	tombstone bool
+	// verifiedAt (Inbound.access): when a control reply last confirmed the
+	// client still holds this session while its data legs are silent.
+	verifiedAt time.Time
 }
 
 type Inbound struct {
@@ -642,15 +645,28 @@ func (i *Inbound) wakeSenderStatus() {
 	}
 }
 
-func (i *Inbound) sendSenderStatus(now time.Time, force bool) {
+func (i *Inbound) sendSenderStatus(now time.Time, dirtyOnly bool) {
 	i.access.Lock()
 	sessions := make([]*serverSession, 0, len(i.sessions))
 	for _, session := range i.sessions {
+		if !session.core.cfg.SendStatus {
+			continue
+		}
+		if dirtyOnly && !session.core.statusDirty.Swap(false) {
+			continue
+		}
 		sessions = append(sessions, session)
 	}
 	i.access.Unlock()
+	if len(sessions) == 0 {
+		return
+	}
+	memory, idleShare := i.cfg.Memory.snapshotWithIdleShare(now)
 	for _, session := range sessions {
-		session.core.queueSenderStatus(now, force)
+		if !dirtyOnly {
+			session.core.statusDirty.Store(false)
+		}
+		session.core.queueSenderStatusWithMemory(now, dirtyOnly, memory, idleShare)
 	}
 }
 

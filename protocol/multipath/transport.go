@@ -258,6 +258,7 @@ func (c *mpCore) legFailed(leg *mpLeg, stage legFailureStage, err error) {
 	// The peer's path receipts may have gone only on this leg: the
 	// remaining legs carry the current feedback at once.
 	c.feedbackDirty = true
+	c.dgFeedbackDirty = true
 	c.stateMu.Unlock()
 	leg.close(err)
 	c.cancelLegProbe(leg.id)
@@ -269,6 +270,7 @@ func (c *mpCore) legFailed(leg *mpLeg, stage legFailureStage, err error) {
 		c.lastFailStage = stage
 		c.legFailureMu.Unlock()
 	}
+	c.statusDirty.Store(true)
 	if c.cfg.OnStatusEvent != nil {
 		c.cfg.OnStatusEvent()
 	}

@@ -20,6 +20,8 @@ func (c *mpCore) pumpLoop() {
 	var received flowRate // what arrives in order, for the feedback datagrams
 	streamOwed, lastStreamPressure := false, false
 	var copyDue time.Time // a feedback copy was skipped for spacing; it is due then
+	var dgFeedbackAt [maxLegs]time.Time
+	var lastDgFeedbackAt, dgCopyDue time.Time
 	// excludedSince is, per leg id, when the shared health check was first
 	// seen excluding it; zero while it allows it.
 	var excludedSince [maxLegs]time.Time
@@ -93,6 +95,7 @@ func (c *mpCore) pumpLoop() {
 			// feedback at once. What the leg holds is repaired once it
 			// stalls, as on any leg.
 			c.feedbackDirty = true
+			c.dgFeedbackDirty = true
 		}
 		c.dgPaths = paths
 		wait := time.Second
@@ -136,6 +139,7 @@ func (c *mpCore) pumpLoop() {
 		if c.reportedFull {
 			if now.Sub(lastFeedback) >= 20*time.Millisecond && c.memory.receiveRoom() >= 2*int64(c.cfg.FrameSize) {
 				c.feedbackDirty = true
+				c.dgFeedbackDirty = true
 			}
 			wait = min(wait, 20*time.Millisecond)
 		}
@@ -156,9 +160,11 @@ func (c *mpCore) pumpLoop() {
 		// stream, which a lossy leg delays by round trips, and meanwhile
 		// the peer would resend everything it sent as datagrams and wait
 		// for a window update.
+		dgCopyReady := !dgCopyDue.IsZero() && !now.Before(dgCopyDue)
 		datagramOnly := primary == nil && datagramFeedback != 0 && !c.datagramRXAt.IsZero()
-		if (primary != nil || datagramOnly) && c.feedbackDirty {
-			if now.Sub(lastFeedback) >= 5*time.Millisecond || c.rx.Complete() {
+		if (primary != nil || datagramOnly) && (c.feedbackDirty || dgCopyReady) {
+			streamDirty := c.feedbackDirty
+			if !streamDirty || now.Sub(lastFeedback) >= 5*time.Millisecond || c.rx.Complete() {
 				c.legsMu.RLock()
 				feedback := c.feedbackLockedWithoutLegs()
 				c.legsMu.RUnlock()
@@ -170,7 +176,7 @@ func (c *mpCore) pumpLoop() {
 				// This applies only while the peer's data copies actually
 				// arrive by datagram; a change of the pressure flag (a paused
 				// sender learning that room returned) always takes the streams.
-				onStreams := true
+				onStreams := streamDirty
 				pressure := feedback.Flags&flowFlagPressure != 0
 				// Feedback goes as datagrams for a small flow: unless its data
 				// arrive at a quarter of the peer's small flow rate or more,
@@ -180,23 +186,53 @@ func (c *mpCore) pumpLoop() {
 				// acknowledgements recover, and a session no stream can
 				// carry feedback for yet always have it. Like the streams'
 				// copies, none on backups unless only backups carry small
-				// flows now: they may be metered.
+				// flows now: they may be metered. Idle repeats and periodic
+				// stream-sync wakeups carry no new receive state and send no
+				// datagram copies; secondary UDP legs space their redundant
+				// copies by feedbackCopyInterval, flushing the trailing copy
+				// once the spacing allows.
 				active := !c.datagramRXAt.IsZero() && now.Sub(c.datagramRXAt) < datagramActiveWindow
+				dgDirty := c.dgFeedbackDirty
 				var feedbackLegs byte
 				if !controlOnly && datagramFeedback != 0 {
 					bulk := received.update(c.rx.Ack(), now)*bottleneckShare >= float64(c.cfg.PeerSmallRate)
-					if active || primary == nil || !bulk {
+					if (dgDirty || dgCopyReady) && (active || primary == nil || !bulk) {
 						feedbackLegs = c.datagramTierLocked(datagramFeedback)
 					}
 				}
+				dgCopyDue = time.Time{}
+				var sendDgLegs byte
 				if feedbackLegs != 0 {
+					dgPrimary := c.bestDatagramFeedbackLegLocked(feedbackLegs)
+					if dgDirty {
+						lastDgFeedbackAt = now
+					}
+					for id := uint8(0); id < maxLegs; id++ {
+						if feedbackLegs&(1<<id) == 0 {
+							continue
+						}
+						if dgDirty && (int(id) == dgPrimary || c.rx.Complete() || newlyExcluded || now.Sub(dgFeedbackAt[id]) >= feedbackCopyInterval) ||
+							!dgDirty && dgFeedbackAt[id].Before(lastDgFeedbackAt) && now.Sub(dgFeedbackAt[id]) >= feedbackCopyInterval {
+							sendDgLegs |= 1 << id
+							dgFeedbackAt[id] = now
+						} else if dgDirty || dgFeedbackAt[id].Before(lastDgFeedbackAt) {
+							if due := dgFeedbackAt[id].Add(feedbackCopyInterval); dgCopyDue.IsZero() || due.Before(dgCopyDue) {
+								dgCopyDue = due
+							}
+						}
+					}
+				}
+				if sendDgLegs != 0 {
 					var sacks []stream.Range
 					if active {
 						sacks = c.rx.ReceivedRanges(maxFlowSACKs, sackSpan)
 					}
-					c.queueDatagramFeedbackLocked(frame, sacks, active, reports, reported, feedbackLegs)
-					onStreams = !active || pressure != lastStreamPressure || c.reportedFull || c.rx.Complete() || now.Sub(lastStreamFeedback) >= datagramStreamFeedback
+					c.queueDatagramFeedbackLocked(frame, sacks, active, reports, reported, sendDgLegs)
+					if streamDirty {
+						onStreams = !active || pressure != lastStreamPressure || c.reportedFull || c.rx.Complete() || now.Sub(lastStreamFeedback) >= datagramStreamFeedback
+					}
 				}
+				c.dgFeedbackDirty = false
 				if primary == nil {
 					onStreams = false // the streams take it once a leg is ready
 				}
@@ -222,15 +258,23 @@ func (c *mpCore) pumpLoop() {
 						}
 					}
 					lastStreamFeedback, streamOwed, lastStreamPressure = now, false, pressure
-				} else {
+				} else if streamDirty {
 					streamOwed = true
 					wait = min(wait, datagramStreamFeedback-now.Sub(lastStreamFeedback))
 				}
-				c.feedbackDirty = false
-				lastFeedback, lastFeedbackSeen = now, c.rx.MaxSeen
+				if streamDirty {
+					c.feedbackDirty = false
+					lastFeedback, lastFeedbackSeen = now, c.rx.MaxSeen
+				}
 			} else {
 				wait = 5*time.Millisecond - now.Sub(lastFeedback)
 			}
+		}
+		if !copyDue.IsZero() {
+			wait = min(wait, max(0, copyDue.Sub(now)))
+		}
+		if !dgCopyDue.IsZero() {
+			wait = min(wait, max(0, dgCopyDue.Sub(now)))
 		}
 		legs := c.availableLegs()
 		// Failover sessions are owned through the shared control channel and
@@ -386,6 +430,17 @@ func (l *mpLeg) lastHeard() time.Time {
 		return monoTime(at)
 	}
 	return l.addedAt
+}
+
+// heardRecently reports whether any attached leg of the session received a
+// frame (or joined) within window of now.
+func (c *mpCore) heardRecently(now time.Time, window time.Duration) bool {
+	for _, leg := range c.availableLegs() {
+		if now.Sub(leg.lastHeard()) < window {
+			return true
+		}
+	}
+	return false
 }
 
 var (

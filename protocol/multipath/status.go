@@ -43,6 +43,7 @@ type coreTrafficCounters struct {
 	// needed a repair, their total and longest wait from first
 	// transmission (ns), and repairs that were not needed.
 	datagramParity, datagramParityRX, datagramDecoded      uint64
+	datagramAckTX, datagramAckRX                           uint64
 	datagramRepaired, datagramRepairWait, datagramSpurious uint64
 	datagramRepairMax                                      int64
 }
@@ -142,6 +143,8 @@ func (c *coreTrafficCounters) add(other coreTrafficCounters) {
 	c.datagramParity += other.datagramParity
 	c.datagramParityRX += other.datagramParityRX
 	c.datagramDecoded += other.datagramDecoded
+	c.datagramAckTX += other.datagramAckTX
+	c.datagramAckRX += other.datagramAckRX
 	c.datagramRepaired += other.datagramRepaired
 	c.datagramRepairWait += other.datagramRepairWait
 	c.datagramSpurious += other.datagramSpurious
@@ -204,10 +207,15 @@ type coreStatusSnapshot struct {
 }
 
 func (c *mpCore) statusSnapshot() coreStatusSnapshot {
+	return c.statusSnapshotAt(time.Now(), -1, true)
+}
+
+func (c *mpCore) statusSnapshotAt(now time.Time, idleShare int64, includePipeline bool) coreStatusSnapshot {
 	snapshot := coreStatusSnapshot{
 		active:             c.active.Load(),
 		bulkEntries:        c.bulkEntries.Load(),
 		bulkExits:          c.bulkExits.Load(),
+		replayBytes:        c.replayBytes.Load(),
 		reorderBytes:       c.reorderBytes.Load(),
 		reorderFrames:      c.reorderCount.Load(),
 		replayPeak:         c.replayPeak.Load(),
@@ -229,12 +237,13 @@ func (c *mpCore) statusSnapshot() coreStatusSnapshot {
 			logicalRX: c.egressBytes.Load(),
 		},
 	}
-	now := time.Now()
 	c.stateMu.Lock()
 	snapshot.dataMode = c.dataModeLocked()
 	snapshot.unsentLimit = c.unsentLimitLocked()
-	snapshot.historyLimit = c.historyLimitLocked(now)
-	snapshot.send, snapshot.receive = c.flowPipelineLocked(now)
+	snapshot.historyLimit = c.historyLimitSnapshotLocked(now, idleShare)
+	if includePipeline {
+		snapshot.send, snapshot.receive = c.flowPipelineWithShareLocked(now, idleShare)
+	}
 	for index := range snapshot.legOutstanding {
 		if leg := c.getLeg(uint8(index)); leg != nil {
 			snapshot.legOutstanding[index] = leg.path.Outstanding()
@@ -271,6 +280,8 @@ func (c *mpCore) statusSnapshot() coreStatusSnapshot {
 	snapshot.counters.datagramParity = c.datagramParityB.Load()
 	snapshot.counters.datagramParityRX = c.datagramParityRX.Load()
 	snapshot.counters.datagramDecoded = c.datagramDecodedB.Load()
+	snapshot.counters.datagramAckTX = c.datagramAckTX.Load()
+	snapshot.counters.datagramAckRX = c.datagramAckRX.Load()
 	snapshot.counters.datagramRepaired = c.datagramRepaired.Load()
 	snapshot.counters.datagramRepairWait = c.datagramRepairWait.Load()
 	snapshot.counters.datagramSpurious = c.datagramSpurious.Load()
@@ -282,9 +293,6 @@ func (c *mpCore) statusSnapshot() coreStatusSnapshot {
 	c.legFailureMu.Lock()
 	snapshot.legFailures = c.legFailures
 	c.legFailureMu.Unlock()
-	c.replayMu.Lock()
-	snapshot.replayBytes = c.replayBytes
-	c.replayMu.Unlock()
 	c.failureMu.Lock()
 	snapshot.failure = c.failure
 	snapshot.failureAt = c.failureAt
@@ -506,7 +514,7 @@ func (s *outboundStatus) addSession(id [16]byte, destination string, core *mpCor
 }
 
 func (s *outboundStatus) removeSession(session *statusSession) {
-	finalSnapshot := session.core.statusSnapshot()
+	finalSnapshot := session.core.statusSnapshotAt(time.Now(), 0, false)
 	s.access.Lock()
 	if current := s.sessions[session.id]; current == session {
 		delete(s.sessions, session.id)
@@ -746,6 +754,8 @@ type statusDatagrams struct {
 	ParityBytes     uint64  `json:"parity_bytes"`
 	ParityRXBytes   uint64  `json:"parity_rx_bytes"`
 	DecodedBytes    uint64  `json:"decoded_bytes"`
+	AckTXBytes      uint64  `json:"ack_tx_bytes,omitempty"`
+	AckRXBytes      uint64  `json:"ack_rx_bytes,omitempty"`
 	Repaired        uint64  `json:"repaired"`
 	RepairWaitMS    float64 `json:"repair_wait_ms"`
 	RepairWaitMaxMS float64 `json:"repair_wait_max_ms"`
@@ -1001,9 +1011,10 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	legErrors := s.legErrors
 	s.access.Unlock()
 
+	memorySnapshot, idleShare := s.config.cfg.Memory.snapshotWithIdleShare(now)
 	snapshots := make([]sampledSession, 0, len(sessions))
 	for _, session := range sessions {
-		snapshot := session.core.statusSnapshot()
+		snapshot := session.core.statusSnapshotAt(now, idleShare, false)
 		totals.add(snapshot.counters)
 		localSenderTotals.add(snapshot.localSenderTotals())
 		if snapshot.peerSender.status.Sequence > 0 {
@@ -1043,7 +1054,6 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	s.previousUDP = udpTotals
 	s.previousSessions = nextPreviousSessions
 
-	memorySnapshot := s.config.cfg.Memory.snapshot()
 	policy := s.config.policy.Upload.normalized(s.config.cfg.FrameSize)
 	parameters := statusParameters{
 		FrameSize: s.config.cfg.FrameSize, MemoryLimitBytes: memorySnapshot.LimitBytes, HandshakeTimeoutMS: s.config.handshakeTimeout.Milliseconds(),
@@ -1200,6 +1210,11 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 	if r := s.config.recovery; r != nil {
 		logical.UDP = r.udpStatus(now)
 	}
+	type topFlowCandidate struct {
+		flow statusFlow
+		core *mpCore
+	}
+	var topCandidates []topFlowCandidate
 	var latestActivation time.Time
 	var latestRemote time.Time
 	var latestRemoteFailure [maxLegs]time.Time
@@ -1263,8 +1278,6 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			Cumulative:    statusTraffic{TXBytes: snapshot.counters.logicalTX, RXBytes: snapshot.counters.logicalRX},
 			Legs:          item.rates,
 			LegsPresent:   snapshot.legPresent,
-			Send:          snapshot.send,
-			Receive:       snapshot.receive,
 		}
 		for legIndex := range legs {
 			leg := &legs[legIndex]
@@ -1321,14 +1334,18 @@ func (s *outboundStatus) buildDocument(now time.Time) statusDocument {
 			}
 		}
 		if flow.Current.TXBytesPS+flow.Current.RXBytesPS > 0 || flowLegRate(flow) > 0 {
-			logical.TopFlows = append(logical.TopFlows, flow)
+			topCandidates = append(topCandidates, topFlowCandidate{flow: flow, core: item.session.core})
 		}
 	}
-	sort.Slice(logical.TopFlows, func(left, right int) bool {
-		return flowLegRate(logical.TopFlows[left]) > flowLegRate(logical.TopFlows[right])
+	sort.Slice(topCandidates, func(left, right int) bool {
+		return flowLegRate(topCandidates[left].flow) > flowLegRate(topCandidates[right].flow)
 	})
-	if len(logical.TopFlows) > statusTopFlowCount {
-		logical.TopFlows = logical.TopFlows[:statusTopFlowCount]
+	if len(topCandidates) > statusTopFlowCount {
+		topCandidates = topCandidates[:statusTopFlowCount]
+	}
+	for _, candidate := range topCandidates {
+		candidate.flow.Send, candidate.flow.Receive = candidate.core.flowPipeline(now, idleShare)
+		logical.TopFlows = append(logical.TopFlows, candidate.flow)
 	}
 	logical.RemoteSender.Stale = logical.RemoteSender.StaleConnections > 0
 	s.peakReplayLocal = max(s.peakReplayLocal, logical.LocalSender.SendBufferBytes)
@@ -1479,13 +1496,14 @@ func (s *outboundStatus) close() error {
 }
 
 func datagramStatus(totals coreTrafficCounters) *statusDatagrams {
-	if totals.datagramTX == 0 && totals.datagramRX == 0 {
+	if totals.datagramTX == 0 && totals.datagramRX == 0 && totals.datagramAckTX == 0 && totals.datagramAckRX == 0 {
 		return nil
 	}
 	out := &statusDatagrams{
 		TXBytes: totals.datagramTX, RXBytes: totals.datagramRX, UsedBytes: totals.datagramUsed,
 		DataBytes: totals.datagramData, Repairs: totals.datagramRepairs, RepairBytes: totals.datagramRepairBytes, StreamBytes: totals.datagramStream,
 		ParityBytes: totals.datagramParity, ParityRXBytes: totals.datagramParityRX, DecodedBytes: totals.datagramDecoded,
+		AckTXBytes: totals.datagramAckTX, AckRXBytes: totals.datagramAckRX,
 		Repaired: totals.datagramRepaired, RepairWaitMaxMS: durationMilliseconds(time.Duration(totals.datagramRepairMax)), Spurious: totals.datagramSpurious,
 	}
 	if totals.datagramRepaired > 0 {

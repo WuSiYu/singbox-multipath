@@ -294,9 +294,7 @@ func TestFlowRegressionTransientControlStallThenIdle(t *testing.T) {
 		}
 		time.Sleep(2 * time.Second)
 		synctest.Wait()
-		left.replayMu.Lock()
-		pending := left.replayBytes
-		left.replayMu.Unlock()
+		pending := left.replayBytes.Load()
 		t.Logf("after recovered: replay=%d ack=%d next=%d fallback=%d", pending, left.ackedNext.Load(), left.txSeq.Load(), left.fallbackF.Load())
 		time.Sleep(6 * time.Second)
 		synctest.Wait()

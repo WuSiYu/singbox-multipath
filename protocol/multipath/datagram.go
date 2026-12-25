@@ -624,8 +624,8 @@ func (c *mpCore) sendDatagrams(out []pendingDatagram) {
 		switch {
 		case d.kind == recoveryUDPAck:
 			for leg := byte(0); leg < maxLegs; leg++ {
-				if d.legs&(1<<leg) != 0 {
-					c.cfg.SendDatagram(d.kind, leg, 0, 0, 0, 0, d.data)
+				if d.legs&(1<<leg) != 0 && c.cfg.SendDatagram(d.kind, leg, 0, 0, 0, 0, d.data) {
+					c.datagramAckTX.Add(uint64(len(d.data)))
 				}
 			}
 		case d.batch:
@@ -801,6 +801,7 @@ func (c *mpCore) receiveDatagramFeedback(data []byte) {
 			c.cfg.OnPeerReport(x.reports, x.present)
 		}
 	}
+	c.datagramAckRX.Add(uint64(len(data)))
 	_ = c.handleWindow(message)
 }
 
@@ -820,8 +821,8 @@ func (c *mpCore) datagramSummary() string {
 	if c.cfg.DatagramFEC {
 		mode = "fec"
 	}
-	return fmt.Sprintf("multipath datagrams (%s): data %d sent %d parity %d repairs %d repaired %d wait %v max %v spurious %d stream %d; received %d parity %d decoded %d",
+	return fmt.Sprintf("multipath datagrams (%s): data %d sent %d parity %d repairs %d repaired %d wait %v max %v spurious %d stream %d; received %d parity %d decoded %d; ack tx %d rx %d",
 		mode, c.datagramOnlyB.Load(), c.datagramTX.Load(), c.datagramParityB.Load(), c.datagramRepairE.Load(), repaired,
 		wait.Round(time.Millisecond), time.Duration(c.datagramRepairMax.Load()).Round(time.Millisecond), c.datagramSpurious.Load(), c.datagramStreamB.Load(),
-		c.datagramRX.Load(), c.datagramParityRX.Load(), c.datagramDecodedB.Load())
+		c.datagramRX.Load(), c.datagramParityRX.Load(), c.datagramDecodedB.Load(), c.datagramAckTX.Load(), c.datagramAckRX.Load())
 }

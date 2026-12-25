@@ -366,10 +366,7 @@ func testCoreLeg1FailureFallsBackToLeg0(t *testing.T, saving bool) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		left.replayMu.Lock()
-		replayBytes := left.replayBytes
-		left.replayMu.Unlock()
-		if replayBytes > 0 {
+		if left.replayBytes.Load() > 0 {
 			break
 		}
 		if time.Now().After(deadline) {

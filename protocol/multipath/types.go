@@ -253,6 +253,8 @@ type mpCore struct {
 	datagramParityB    atomic.Uint64           // parity bytes sent, all legs
 	datagramParityRX   atomic.Uint64           // parity bytes received
 	datagramDecodedB   atomic.Uint64           // bytes recovered from parity
+	datagramAckTX      atomic.Uint64           // feedback datagram payload bytes sent, all legs
+	datagramAckRX      atomic.Uint64           // feedback datagram payload bytes received
 	datagramRepaired   atomic.Uint64           // pieces acknowledged after a repair
 	datagramRepairWait atomic.Uint64           // their total time from first transmission, ns
 	datagramRepairMax  atomic.Int64            // the longest of them, ns
@@ -297,8 +299,7 @@ type mpCore struct {
 	localReadClosed    atomic.Bool
 	ackedNext          atomic.Uint64
 	rxExpected         atomic.Uint64
-	replayMu           sync.Mutex
-	replayBytes        int64
+	replayBytes        atomic.Int64
 	reorderBytes       atomic.Int64
 	reorderCount       atomic.Int64
 	replayPeak         atomic.Int64
@@ -325,6 +326,7 @@ type mpCore struct {
 	txReserve          chan []byte
 	peerStatusMu       sync.Mutex
 	peerStatus         peerSenderStatus
+	statusDirty        atomic.Bool
 	statusMu           sync.Mutex
 	statusSeq          uint64
 	lastStatus         senderStatus
@@ -355,6 +357,7 @@ type mpCore struct {
 	mappings           []dataMapping
 	mappingHead        int
 	feedbackDirty      bool
+	dgFeedbackDirty    bool // stateMu; new receive state not yet sent as a datagram feedback
 
 	closeProgressAt  time.Time // stateMu; full Close drain only, never CloseWrite
 	closeProgressACK uint64

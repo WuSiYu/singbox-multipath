@@ -5,9 +5,17 @@ import (
 	"errors"
 	"io"
 	"net"
+	"time"
 )
 
-const recoveryQueryLimit = 64
+const (
+	recoveryQueryLimit = 64
+	// ownershipQuerySilence gates server ownership queries: a session with an
+	// attached leg heard within two idle feedback periods proves liveness on
+	// its own data stream, and a silent session confirmed present by the
+	// client is not re-queried until another silence window passes.
+	ownershipQuerySilence = 2 * idleFeedbackInterval
+)
 
 // Each control connection owns one bounded query batch. A reply is an absence
 // bitmap for that exact batch, not an inventory snapshot or a timeout inference.
@@ -112,33 +120,58 @@ func (r *recoveryClient) absentSessions(queries recoverySessionQueries) uint64 {
 	return absent
 }
 
-func (g *recoveryServerGroup) sessionQueries() (queries recoverySessionQueries) {
+func (g *recoveryServerGroup) sessionQueries(now time.Time) (queries recoverySessionQueries) {
+	g.i.access.Lock()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	defer g.i.access.Unlock()
 	if g.closed {
 		return
 	}
-	queries.count = uint16(min(recoveryQueryLimit, g.tcpSessions.Len()))
-	for n := range int(queries.count) {
+	total := g.tcpSessions.Len()
+	for range total {
+		if queries.count >= recoveryQueryLimit {
+			break
+		}
 		entry := g.tcpSessions.Front()
-		queries.ids[n] = entry.Value.([16]byte)
+		id := entry.Value.([16]byte)
 		g.tcpSessions.MoveToBack(entry)
+		session := g.i.sessions[id]
+		if session != nil && session.group == g {
+			if session.core.isDone() || session.core.heardRecently(now, ownershipQuerySilence) {
+				continue
+			}
+			if !session.verifiedAt.IsZero() && now.Sub(session.verifiedAt) < ownershipQuerySilence {
+				continue
+			}
+		}
+		queries.ids[queries.count] = id
+		queries.count++
 	}
 	return
 }
 
-func (g *recoveryServerGroup) releaseAbsentSessions(queries recoverySessionQueries, absent uint64) {
+func (g *recoveryServerGroup) releaseAbsentSessions(queries recoverySessionQueries, absent uint64, now time.Time) {
+	if queries.count == 0 {
+		return
+	}
+	var gone []*mpCore
+	g.i.access.Lock()
 	for n := range int(queries.count) {
-		if absent&(uint64(1)<<n) == 0 {
+		session := g.i.sessions[queries.ids[n]]
+		if session == nil || session.group != g {
 			continue
 		}
-		g.i.access.Lock()
-		session := g.i.sessions[queries.ids[n]]
-		g.i.access.Unlock()
-		if session != nil && session.group == g {
-			// Ownership has ended even if a terminal frame could not cross a
-			// failed data path. No application or transport timeout is guessed.
-			session.core.peerSessionGone(net.ErrClosed, frameTypeSessionClose)
+		if absent&(uint64(1)<<n) == 0 {
+			session.verifiedAt = now
+			continue
 		}
+		gone = append(gone, session.core)
+	}
+	g.i.access.Unlock()
+	for _, core := range gone {
+		// Ownership has ended even if a terminal frame could not cross a
+		// failed data path. No application or transport timeout is guessed.
+		core.peerSessionGone(net.ErrClosed, frameTypeSessionClose)
 	}
 }

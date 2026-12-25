@@ -154,12 +154,11 @@ func (c *mpCore) releaseAfterShutdown(legs []*mpLeg, err error) {
 	}
 	c.tx.Close()
 	c.rx.Close()
+	c.clearFECBatchesLocked()
 	c.rxClosed = true
 	c.signalReadersLocked()
 	c.mappings = nil
-	c.replayMu.Lock()
-	c.replayBytes = 0
-	c.replayMu.Unlock()
+	c.replayBytes.Store(0)
 	c.reorderBytes.Store(0)
 	c.reorderCount.Store(0)
 	c.stateMu.Unlock()
@@ -450,6 +449,32 @@ func (c *mpCore) historyLimitLocked(now time.Time) uint64 {
 	return min(limit, max(share, c.unsentLimitLocked()+uint64(c.cfg.FrameSize)))
 }
 
+// historyLimitSnapshotLocked is a read-only view of historyLimitLocked for
+// telemetry and status sampling: it leaves historyGrant and historyAt
+// untouched and reuses idleShare without taking memoryBudget.access when the
+// session holds no transmit payload and has no backlogged writer. Pass
+// idleShare < 0 when no shared idle share was precomputed. Caller holds stateMu.
+func (c *mpCore) historyLimitSnapshotLocked(now time.Time, idleShare int64) uint64 {
+	rate, rtt := c.carryingRateLocked()
+	unsent := c.unsentLimitLocked()
+	target := max(uint64(historyFloor), uint64(2*rate*rtt.Seconds())) + unsent
+	grant := c.historyGrant
+	if !c.historyAt.IsZero() && grant > target {
+		elapsed := now.Sub(c.historyAt).Seconds()
+		grant = max(target, grant-uint64(float64(grant-target)*min(1, elapsed*0.1)))
+	}
+	grant = max(grant, target)
+	limit := min(grant, uint64(max(c.cfg.SendBufferBytes, int64(c.cfg.FrameSize))))
+	held := c.txHeld.Load()
+	wanting := c.writerBacklogged(now)
+	shareBytes := idleShare
+	if held > 0 || wanting || shareBytes < 0 {
+		shareBytes = c.memory.transmitShare(c, now, held, wanting)
+	}
+	share := uint64(max(0, shareBytes))
+	return min(limit, max(share, unsent+uint64(c.cfg.FrameSize)))
+}
+
 // growHistoryLocked expands the history grant once per RTT while an idle path
 // shows that history, not the network, is the bottleneck.
 func (c *mpCore) growHistoryLocked(now time.Time) {
@@ -487,8 +512,7 @@ func (c *mpCore) updateStateCountersLocked() {
 	c.reorderCount.Store(int64(pages))
 	updateAtomicPeak(&c.reorderPeak, int64(reordered))
 	updateAtomicPeak(&c.reorderFPeak, int64(pages))
-	c.replayMu.Lock()
-	c.replayBytes = int64(c.tx.Buffered())
-	updateAtomicPeak(&c.replayPeak, c.replayBytes)
-	c.replayMu.Unlock()
+	buffered := int64(c.tx.Buffered())
+	c.replayBytes.Store(buffered)
+	updateAtomicPeak(&c.replayPeak, buffered)
 }

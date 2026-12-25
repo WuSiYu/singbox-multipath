@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/sagernet/sing-box/protocol/multipath/stream"
@@ -1314,5 +1315,181 @@ func TestBestIdleLegReady(t *testing.T) {
 	legs[1].ready.Store(true)
 	if leg := c.bestIdleLegLocked(nil, 1000, true); leg != legs[1] {
 		t.Fatalf("ready leg %v", leg)
+	}
+}
+
+func TestDatagramFeedbackSpacingAndIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testCoreConfig()
+		cfg.SmallRate = 1 << 40
+		policy := &recoveryPolicy{}
+		policy.update(recoveryState{epoch: 1, mask: 7, udpMask: 7})
+		cfg.Recovery = policy
+
+		var left, right *mpCore
+		var acks [maxLegs]atomic.Uint64
+		leftCfg := cfg
+		leftCfg.DatagramData, leftCfg.DatagramLegMask = true, 7
+		leftCfg.DatagramLegs = func() byte { return 7 }
+		leftCfg.SendDatagram = func(kind, leg byte, pn uint32, seq uint64, index, total uint16, data []byte) bool {
+			return true
+		}
+
+		rightCfg := cfg
+		rightCfg.DatagramFeedback, rightCfg.PeerSmallRate, rightCfg.DatagramLegMask = true, cfg.SmallRate, 7
+		rightCfg.DatagramLegs = func() byte { return 7 }
+		rightCfg.SendDatagram = func(kind, leg byte, pn uint32, seq uint64, index, total uint16, data []byte) bool {
+			if kind == recoveryUDPAck {
+				acks[leg].Add(1)
+				left.receiveDatagramFeedback(append([]byte(nil), data...))
+			}
+			return true
+		}
+
+		var leftApp, rightApp net.Conn
+		left, leftApp = newCore(context.Background(), leftCfg)
+		right, rightApp = newCore(context.Background(), rightCfg)
+		defer func() {
+			leftApp.Close()
+			rightApp.Close()
+			left.Close()
+			right.Close()
+			<-left.released
+			<-right.released
+		}()
+		for id := uint8(0); id < maxLegs; id++ {
+			a, b := net.Pipe()
+			connectTestLeg(t, left, right, id, a, b)
+		}
+		waitLegsReady(t, left, 0, 1, 2)
+		synctest.Wait()
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+
+		// First arrival sends feedback immediately on every active UDP leg.
+		right.receiveDatagram(0, 1, 0, 0, 0, bytes.Repeat([]byte{1}, 100))
+		synctest.Wait()
+		if acks[0].Load() != 1 || acks[1].Load() != 1 || acks[2].Load() != 1 {
+			t.Fatalf("initial burst ACKs = [%d %d %d], want [1 1 1]", acks[0].Load(), acks[1].Load(), acks[2].Load())
+		}
+
+		// Subsequent arrivals within feedbackCopyInterval (20 ms) send on the
+		// primary leg every 5 ms while spacing secondary legs.
+		time.Sleep(6 * time.Millisecond)
+		right.receiveDatagram(0, 2, 100, 0, 0, bytes.Repeat([]byte{2}, 100))
+		synctest.Wait()
+		time.Sleep(6 * time.Millisecond)
+		right.receiveDatagram(0, 3, 200, 0, 0, bytes.Repeat([]byte{3}, 100))
+		synctest.Wait()
+		if acks[0].Load() != 3 || acks[1].Load() != 1 || acks[2].Load() != 1 {
+			t.Fatalf("within 20ms spacing ACKs = [%d %d %d], want [3 1 1]", acks[0].Load(), acks[1].Load(), acks[2].Load())
+		}
+
+		// Once feedbackCopyInterval elapses, one trailing copy flushes to the
+		// secondary legs.
+		time.Sleep(10 * time.Millisecond)
+		synctest.Wait()
+		if acks[0].Load() != 3 || acks[1].Load() != 2 || acks[2].Load() != 2 {
+			t.Fatalf("after trailing copy flush ACKs = [%d %d %d], want [3 2 2]", acks[0].Load(), acks[1].Load(), acks[2].Load())
+		}
+
+		// Stream-owed sync (100 ms) and idle repeats (15 s) send stream WINDOW
+		// frames without emitting redundant datagram ACKs.
+		before := [maxLegs]uint64{acks[0].Load(), acks[1].Load(), acks[2].Load()}
+		streamBefore := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load() + right.legCounters[2].feedbackTX.Load()
+		time.Sleep(idleFeedbackInterval + time.Second)
+		synctest.Wait()
+		after := [maxLegs]uint64{acks[0].Load(), acks[1].Load(), acks[2].Load()}
+		streamAfter := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load() + right.legCounters[2].feedbackTX.Load()
+		if after != before {
+			t.Fatalf("idle period emitted datagram ACKs: before=%v after=%v", before, after)
+		}
+		if streamAfter <= streamBefore {
+			t.Fatal("idle period did not emit stream feedback")
+		}
+		if right.datagramAckTX.Load() == 0 || left.datagramAckRX.Load() != right.datagramAckTX.Load() {
+			t.Fatalf("ack byte counters mismatch: tx=%d rx=%d", right.datagramAckTX.Load(), left.datagramAckRX.Load())
+		}
+	})
+}
+
+func TestFECReceiveMemoryAccounting(t *testing.T) {
+	budget := newMemoryBudget(4<<20, false)
+	// Pre-populate the datagramPayload cache slot with non-zero bytes to verify
+	// padded short tail shards are zero-cleared before Reed-Solomon decode.
+	dirty := budget.tryAcquireOther(datagramPayload)
+	for i := range dirty {
+		dirty[i] = 0xff
+	}
+	budget.releaseOther(dirty)
+
+	cfg := testCoreConfig()
+	cfg.Memory = budget
+	cfg.DatagramFeedback = true
+	c, app := newCore(context.Background(), cfg)
+	baseReserved := budget.snapshot().ReservedBytes
+
+	payload := make([]byte, 1501) // k=2, size=751; last shard is 750 bytes (< size)
+	for i := range payload {
+		payload[i] = byte(i*31 + 7)
+	}
+	size, k := batchGeometry(len(payload))
+	enc, err := fecEncoder(k, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	paddedLast := make([]byte, size)
+	copy(paddedLast, payload[size:])
+	shards := [][]byte{
+		append([]byte(nil), payload[:size]...),
+		paddedLast,
+		make([]byte, size),
+	}
+	if err = enc.encode(shards); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now()
+	// Deliver only the short second data shard first: charges one buffer.
+	c.stateMu.Lock()
+	c.fecReceiveLocked(0, len(payload), 1, false, payload[size:], now)
+	c.stateMu.Unlock()
+	if got := budget.snapshot().ReservedBytes; got != baseReserved+datagramPayload {
+		t.Fatalf("reserved after 1 shard = %d, want %d", got, baseReserved+datagramPayload)
+	}
+	c.receiveDatagram(0, 1, uint64(size), 1, len(payload), payload[size:])
+
+	// Deliver parity shard 0: reconstructs shard 0 and releases all FEC buffers.
+	c.receiveParity(1, 1, 0, 0, len(payload), shards[2])
+	got := make([]byte, len(payload))
+	_ = app.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err = io.ReadFull(app, got); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatal("reconstructed payload corrupted by recycled buffer padding")
+	}
+	if reserved := budget.snapshot().ReservedBytes; reserved != baseReserved {
+		t.Fatalf("reserved after decode = %d, want %d", reserved, baseReserved)
+	}
+
+	// Queue more incomplete batches than fecBatchLimit and verify eviction + close cleanup.
+	c.stateMu.Lock()
+	for i := range fecBatchLimit + 3 {
+		base := uint64((i + 2) * 4096)
+		c.fecReceiveLocked(base, 1501, 0, false, payload[:size], now.Add(time.Duration(i)*time.Millisecond))
+	}
+	batchCount := len(c.fecBatches)
+	c.stateMu.Unlock()
+	if batchCount != fecBatchLimit {
+		t.Fatalf("fecBatches = %d, want %d", batchCount, fecBatchLimit)
+	}
+
+	_ = app.Close()
+	c.Close()
+	<-c.released
+	snap := budget.snapshot()
+	if snap.UsedBytes != snap.CachedBytes || snap.ReservedBytes != 0 {
+		t.Fatalf("memory leaked after close: %+v", snap)
 	}
 }

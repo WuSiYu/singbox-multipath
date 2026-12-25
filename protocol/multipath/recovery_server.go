@@ -103,13 +103,14 @@ func (i *Inbound) serveRecoveryControl(conn net.Conn, h helloMessage, onClose N.
 		if lease < 2*time.Minute || lease > 2*time.Hour || !state.valid() || binary.BigEndian.Uint16(message[28:]) != 0 {
 			return
 		}
+		now := time.Now()
 		g.mu.Lock()
 		g.lease = lease
-		g.lastSeen = time.Now()
+		g.lastSeen = now
 		g.mu.Unlock()
 		g.policy.update(state)
-		g.releaseAbsentSessions(queries, absent)
-		queries = g.sessionQueries()
+		g.releaseAbsentSessions(queries, absent, now)
+		queries = g.sessionQueries(now)
 		if err := writeRecoveryResponse(conn, message, queries); err != nil {
 			return
 		}

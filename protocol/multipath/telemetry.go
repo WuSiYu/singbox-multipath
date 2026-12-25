@@ -241,6 +241,11 @@ type pendingProbe struct {
 }
 
 func (c *mpCore) buildSenderStatus(now time.Time) senderStatus {
+	memory, idleShare := c.memory.snapshotWithIdleShare(now)
+	return c.buildSenderStatusWithMemory(now, memory, idleShare)
+}
+
+func (c *mpCore) buildSenderStatusWithMemory(now time.Time, memory memorySnapshot, idleShare int64) senderStatus {
 	status := senderStatus{
 		LogicalTX:       c.ingressBytes.Load(),
 		SendBufferLimit: uint64(c.cfg.SendBufferBytes), ReceiveWindowLimit: uint64(c.cfg.ReceiveWindowBytes),
@@ -264,7 +269,7 @@ func (c *mpCore) buildSenderStatus(now time.Time) senderStatus {
 	c.stateMu.Lock()
 	status.DataMode = c.dataModeLocked()
 	status.UnsentLimit = c.unsentLimitLocked()
-	status.HistoryLimit = c.historyLimitLocked(now)
+	status.HistoryLimit = c.historyLimitSnapshotLocked(now, idleShare)
 	for index := range status.LegTX {
 		status.LegTX[index] = c.legCounters[index].txBytes.Load()
 		status.LegTXFrames[index] = c.legCounters[index].txFrames.Load()
@@ -290,7 +295,6 @@ func (c *mpCore) buildSenderStatus(now time.Time) senderStatus {
 		status.LegWriteBlockedNanos[index] = uint64(max(0, blocked))
 	}
 	c.stateMu.Unlock()
-	memory := c.memory.snapshot()
 	status.MemoryUsed = uint64(max(0, memory.UsedBytes))
 	status.MemoryPeakUsed = uint64(max(0, memory.PeakUsedBytes))
 	status.MemoryPressureEvents = memory.PressureEvents
@@ -307,10 +311,7 @@ func (c *mpCore) buildSenderStatus(now time.Time) senderStatus {
 }
 
 func (c *mpCore) replayBytesSnapshot() int64 {
-	c.replayMu.Lock()
-	bytes := c.replayBytes
-	c.replayMu.Unlock()
-	return bytes
+	return c.replayBytes.Load()
 }
 
 // An unchanged sender status is repeated every senderStatusRepeat; the
@@ -324,11 +325,19 @@ func (c *mpCore) queueSenderStatus(now time.Time, force bool) bool {
 	if !c.cfg.SendStatus {
 		return false
 	}
+	memory, idleShare := c.memory.snapshotWithIdleShare(now)
+	return c.queueSenderStatusWithMemory(now, force, memory, idleShare)
+}
+
+func (c *mpCore) queueSenderStatusWithMemory(now time.Time, force bool, memory memorySnapshot, idleShare int64) bool {
+	if !c.cfg.SendStatus {
+		return false
+	}
 	leg0 := c.pickControlLeg(now)
 	if leg0 == nil {
 		return false
 	}
-	status := c.buildSenderStatus(now)
+	status := c.buildSenderStatusWithMemory(now, memory, idleShare)
 	c.statusMu.Lock()
 	comparable := status
 	comparable.Sequence = 0

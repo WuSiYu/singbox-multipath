@@ -77,9 +77,19 @@ type statusFlowReceiveLeg struct {
 	IdleMS   float64 `json:"idle_ms"` // since data last arrived on it; -1 before any
 }
 
+func (c *mpCore) flowPipeline(now time.Time, idleShare int64) (statusFlowSend, statusFlowReceive) {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.flowPipelineWithShareLocked(now, idleShare)
+}
+
 // flowPipelineLocked describes the connection's buffers and legs. Caller
 // holds stateMu.
 func (c *mpCore) flowPipelineLocked(now time.Time) (statusFlowSend, statusFlowReceive) {
+	return c.flowPipelineWithShareLocked(now, -1)
+}
+
+func (c *mpCore) flowPipelineWithShareLocked(now time.Time, idleShare int64) (statusFlowSend, statusFlowReceive) {
 	var send statusFlowSend
 	tx := c.tx
 	send.BufferedBytes = tx.WriteNext - min(tx.Una, tx.WriteNext)
@@ -87,7 +97,7 @@ func (c *mpCore) flowPipelineLocked(now time.Time) (statusFlowSend, statusFlowRe
 	send.InflightBytes = tx.Next - min(tx.Una, tx.Next)
 	send.WindowBytes = tx.WindowEnd - min(tx.Una, tx.WindowEnd)
 	send.UnsentLimitBytes = c.unsentLimitLocked()
-	send.HistoryLimitBytes = c.historyLimitLocked(now)
+	send.HistoryLimitBytes = c.historyLimitSnapshotLocked(now, idleShare)
 	// The oldest byte out is at the head of the stream mappings or of the
 	// datagram pieces, whichever was sent first.
 	var oldest, oldestPiece time.Time

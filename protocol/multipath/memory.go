@@ -673,15 +673,22 @@ func (b *memoryBudget) underPressure() bool {
 }
 
 func (b *memoryBudget) snapshot() memorySnapshot {
+	snapshot, _ := b.snapshotWithIdleShare(time.Now())
+	return snapshot
+}
+
+// snapshotWithIdleShare captures the node's memory counters together with the
+// transmit share an idle session would observe at now under one lock.
+func (b *memoryBudget) snapshotWithIdleShare(now time.Time) (memorySnapshot, int64) {
 	if b == nil {
-		return memorySnapshot{}
+		return memorySnapshot{}, 0
 	}
 	b.access.Lock()
-	now := time.Now()
 	b.updatePressureLocked(now)
 	snapshot := b.snapshotLocked(now)
+	idleShare := b.senders.maxMinLevel(b.txRegionLocked(), monoNanos(now))
 	b.access.Unlock()
-	return snapshot
+	return snapshot, idleShare
 }
 
 func (b *memoryBudget) snapshotLocked(now time.Time) memorySnapshot {

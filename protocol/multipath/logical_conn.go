@@ -302,6 +302,7 @@ func (c *mpCore) signalReadersLocked() {
 func (c *mpCore) markFeedbackLocked() bool {
 	wake := !c.feedbackDirty
 	c.feedbackDirty = true
+	c.dgFeedbackDirty = true
 	return wake
 }
 
@@ -311,6 +312,7 @@ func (c *mpCore) discardLocked() {
 	for data := c.rx.Readable(); len(data) > 0; data = c.rx.Readable() {
 		c.rx.Consume(len(data))
 		c.feedbackDirty = true
+		c.dgFeedbackDirty = true
 	}
 }
 
