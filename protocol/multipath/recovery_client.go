@@ -272,6 +272,9 @@ func (r *recoveryClient) runUDP(id byte) {
 			if err != nil || d.group != r.id || d.leg != id {
 				return
 			}
+			if d.kind == recoveryUDPPong && r.o.psk != "" && !verifyRecoveryUDPAuth(raw, r.o.psk, time.Time{}, false) {
+				return
+			}
 			r.mu.Lock()
 			if d.kind == recoveryUDPPong {
 				if sent, ok := r.udpChallenges[id][d.seq]; ok && now.Sub(sent) < r.timeout {
@@ -413,7 +416,17 @@ func (r *recoveryClient) send(id byte, d recoveryDatagram, duplicate bool) error
 	d.group = r.id
 	d.leg = id
 	d.state = r.policy.snapshot()
-	p, err := d.encode()
+	var p []byte
+	var err error
+	if d.kind == recoveryUDPPing && r.o.psk != "" {
+		now := time.Now()
+		if r.o.clock != nil {
+			now = r.o.clock.now()
+		}
+		p, err = d.encodeAuthenticated(r.o.psk, now)
+	} else {
+		p, err = d.encode()
+	}
 	if err != nil {
 		return err
 	}

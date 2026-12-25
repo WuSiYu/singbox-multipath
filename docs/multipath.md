@@ -2,7 +2,7 @@
 
 [中文](multipath.zh-CN.md) · [Configuration reference](../README.md#english)
 
-This document describes the leg modes, data path, scheduling, memory, session lifecycle, failover and observability of Multipath protocol v16. The README contains deployment examples and the complete configuration reference.
+This document describes the leg modes, data path, scheduling, memory, session lifecycle, failover and observability of Multipath protocol v17. The README contains deployment examples and the complete configuration reference.
 
 ## Scope and relationship to MPTCP
 
@@ -16,11 +16,11 @@ Packet-level congestion control, pacing and retransmission remain inside the chi
 
 Multipath does not encrypt data; the child protocols or private links do. An unprotected listener lets anyone who can reach it use the server to connect to arbitrary targets.
 
-- **`psk`**: with the same pre-shared key on both endpoints, every hello carries an HMAC-SHA256 tag over the session ID, policy, destination, a timestamp and a random nonce. The server rejects a wrong tag, a clock skew above two minutes or a replayed nonce. Both ends take the time from sing-box's `ntp` when the configuration has it, else from the system clock. The PSK protects session setup; it does not encrypt the data that follows.
+- **`psk`**: with the same pre-shared key on both endpoints, every TCP hello carries an HMAC-SHA256 tag over the session ID, policy, destination, a timestamp and a random nonce, and every UDP path challenge (`UDPPing` / `UDPPong`) carries a truncated HMAC-SHA256 tag over its `SMU8` header and a timestamp. The server rejects a wrong tag, a clock skew above two minutes or a replayed hello nonce, and unauthenticated UDP challenges cannot bind or retarget a leg's UDP source address. Both ends take the time from sing-box's `ntp` when the configuration has it, else from the system clock. The PSK protects session setup and UDP source binding; it does not encrypt the data that follows.
 - **`allowed_ips`** (server only): accept child connections and UDP relay datagrams only from these prefixes or single addresses, judged by the source address the server sees. Other connections are closed before their hello is read; other datagrams are dropped.
 - A server with neither `psk` nor `allowed_ips` listening on a non-private address logs a warning at startup.
 
-Both endpoints must run protocol v16, which is compatible with neither beta10–12 (v14) nor the multi-leg prototype (v15), with no fallback. On a version mismatch the server answers with an explicit rejection carrying its version, the client log asks to upgrade both endpoints and the status file reports `server_protocol` -1. Other rejections (authentication, parameter mismatch, closed session) also carry a reason code.
+Both endpoints must run protocol v17, which is not compatible with v16, beta10–12 (v14) or the multi-leg prototype (v15), with no fallback. On a version mismatch the server answers with an explicit rejection carrying its version, the client log asks to upgrade both endpoints and the status file reports `server_protocol` -1. Other rejections (authentication, parameter mismatch, closed session) also carry a reason code.
 
 ## Leg modes and tiered fallback
 
@@ -198,7 +198,7 @@ With `status_file` set, the client asks the server in its hello for sender-statu
 
 | Location | Main fields |
 | --- | --- |
-| `node` | `server_protocol` (16 once a hello was accepted, -1 after a version refusal, omitted before any handshake), `parameters` (including `small_flow_mbps`, `bulk_fallback` and the effective buffer limits) |
+| `node` | `server_protocol` (17 once a hello was accepted, -1 after a version refusal, omitted before any handshake), `parameters` (including `small_flow_mbps`, `bulk_fallback` and the effective buffer limits) |
 | `node.recovery` | `tcp_mask`, `udp_mask` (legs the health check allows), `udp_up` / `udp_down` (bulk UDP legs per direction), `udp_direct`, `create_leg` (where new connections start), and per-leg `paths`: `healthy` (TCP), `udp_healthy`, `udp_capable`, reply ages, `udp_rtt_us`, unavailability counts, and UDP check outcomes: `udp_probes` / `udp_probes_lost` since start, `udp_probes_recent` / `udp_probes_recent_lost` over the last 64 checks (round-trip loss of small datagrams on the leg); with `small_flow_datagrams`, `datagram_loss_out_pct` (loss of the client's datagrams, from their acknowledgements) and `datagram_rate_in_mbps` (how fast the leg delivers a burst of the server's datagrams, which the server paces to), `datagram_srtt_ms` / `datagram_rttvar_ms` (this side's datagram round trip on the leg and its variation, from the acknowledgements) |
 | `node.memory` | `tx_bytes`, `rx_bytes`, `reserved_bytes`, `cached_bytes`, `active_senders`, `active_receivers`, `receive_share_bytes`, `pressure_threshold_bytes` and their peaks |
 | `logical` | `state` (`small`, `bulk`, `failover`, `idle` or `unavailable`), `upload_states` / `download_states` (connections per state: `small`, `bulk`, `failover`, `unknown`), `copy_cumulative`, `udp` (`associations`, `small_up`, `bulk_up`, `direct`), `last_bulk`, `top_flows` (the 10 busiest connections with their state per direction and rate per leg) |

@@ -205,6 +205,13 @@ func recoveryTestInstanceWith(t *testing.T, fast, secondaryUDP, startDown bool, 
 	out.StatusFile = filepath.Join(t.TempDir(), "recovery.json")
 	if configure != nil {
 		configure(out)
+		if out.PSK != "" {
+			for j := range opts.Inbounds {
+				if mpIn, ok := opts.Inbounds[j].Options.(*option.MultipathInboundOptions); ok {
+					mpIn.PSK = out.PSK
+				}
+			}
+		}
 	}
 	instance, err := box.New(box.Options{Context: ctx, Options: opts})
 	if err != nil {
@@ -555,11 +562,12 @@ func TestMultipathRecoveryNewSessionAtFailure(t *testing.T) {
 // recovery UDP channel, without and with small_flow_fec, and arrive
 // byte-exact.
 func TestMultipathSmallFlowDatagrams(t *testing.T) {
-	t.Run("pure", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, false) })
-	t.Run("fec", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, true) })
+	t.Run("pure", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, false, "") })
+	t.Run("fec", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, true, "") })
+	t.Run("fec-psk", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, true, "v17-udp-challenge-psk") })
 }
 
-func testMultipathSmallFlowDatagrams(t *testing.T, fec bool) {
+func testMultipathSmallFlowDatagrams(t *testing.T, fec bool, psk string) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -581,6 +589,7 @@ func testMultipathSmallFlowDatagrams(t *testing.T, fec bool) {
 	instance, _, status := recoveryTestInstanceWith(t, false, false, false, 2*time.Second, func(out *option.MultipathOutboundOptions) {
 		out.SmallFlowDatagrams, out.SmallFlowFEC = true, fec
 		out.SmallFlowMbps = common.Ptr(uint32(24))
+		out.PSK = psk
 	})
 	recoveryWaitStatus(t, status, 3)
 	d, _ := instance.Outbound().Outbound("mp-out")

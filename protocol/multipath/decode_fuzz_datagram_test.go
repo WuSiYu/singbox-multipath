@@ -30,6 +30,9 @@ func recoveryFuzzSeeds(f *testing.F) {
 			f.Add(p)
 		}
 	}
+	if p, err := (recoveryDatagram{kind: recoveryUDPPing, leg: 1, seq: 7, state: state}).encodeAuthenticated("secret", time.Unix(1700000000, 0)); err == nil {
+		f.Add(p)
+	}
 }
 
 // Every recovery datagram that decodes encodes again and decodes to the

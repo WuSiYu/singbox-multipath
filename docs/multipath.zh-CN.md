@@ -2,7 +2,7 @@
 
 [English](multipath.md) · [配置参考](../README.md#中文)
 
-本文说明 Multipath（协议 v16）的腿模式、数据传输、调度、内存、连接生命周期、故障接管和状态统计。部署示例与完整配置字段见 README。
+本文说明 Multipath（协议 v17）的腿模式、数据传输、调度、内存、连接生命周期、故障接管和状态统计。部署示例与完整配置字段见 README。
 
 ## 作用范围与 MPTCP 的关系
 
@@ -16,11 +16,11 @@ TCP/QUIC 的报文拥塞控制、pacing 与重传仍由 child 承担，包括 Hy
 
 Multipath 不加密数据；加密由 child 协议或私有链路负责。监听端口若不加保护，任何能访问它的人都能借服务端访问任意目标。
 
-- **`psk`**：两端配置相同的预共享密钥后，每个 hello 都带 HMAC-SHA256 签名，覆盖会话 ID、策略、目标地址、时间戳和随机 nonce。服务端拒绝签名错误、时间偏差超过 2 分钟或 nonce 重放的 hello。配置了 sing-box 的 `ntp` 时，两端都用它的时间，否则用系统时钟。PSK 只保护建连，不加密后续数据。
+- **`psk`**：两端配置相同的预共享密钥后，每个 TCP hello 都带 HMAC-SHA256 签名（覆盖会话 ID、策略、目标地址、时间戳和随机 nonce），每个 UDP 路径挑战（`UDPPing` / `UDPPong`）也都带覆盖 `SMU8` 包头与时间戳的截断 HMAC-SHA256 签名。服务端拒绝签名错误、时间偏差超过 2 分钟或 hello nonce 重放的请求，未通过认证的 UDP 挑战无法绑定或改绑任何腿的 UDP 回包源地址。配置了 sing-box 的 `ntp` 时，两端都用它的时间，否则用系统时钟。PSK 保护建连与 UDP 源地址绑定，不加密后续数据。
 - **`allowed_ips`**（仅服务端）：只接受来自这些前缀（或单个地址）的 child 连接和 UDP 中继报文，按服务端看到的源地址判断。其他来源的连接在读取 hello 之前就被关闭，报文直接丢弃。
 - 服务端既没有 `psk` 和 `allowed_ips`、又监听在非私有地址时，启动日志会给出警告。
 
-双端必须都使用协议 v16，它与 beta10–12（v14）和多腿原型（v15）都不兼容，也没有回退。版本不一致时，服务端回复带版本号的明确拒绝，客户端日志提示两端同时升级，状态文件的 `server_protocol` 为 -1。其他拒绝原因（认证失败、参数不一致、会话已关闭等）同样带原因码。
+双端必须都使用协议 v17，它与 v16、beta10–12（v14）和多腿原型（v15）都不兼容，也没有回退。版本不一致时，服务端回复带版本号的明确拒绝，客户端日志提示两端同时升级，状态文件的 `server_protocol` 为 -1。其他拒绝原因（认证失败、参数不一致、会话已关闭等）同样带原因码。
 
 ## 腿模式与逐层兜底
 
@@ -198,7 +198,7 @@ DATA_FIN 占用每个发送方向末尾的一个字节序号。只有其之前�
 
 | 位置 | 主要字段 |
 | --- | --- |
-| `node` | `server_protocol`（hello 被接受后为 16，版本被拒绝时为 -1，尚未握手时省略）、`parameters`（含 `small_flow_mbps`、`bulk_fallback` 和实际缓冲上限） |
+| `node` | `server_protocol`（hello 被接受后为 17，版本被拒绝时为 -1，尚未握手时省略）、`parameters`（含 `small_flow_mbps`、`bulk_fallback` 和实际缓冲上限） |
 | `node.recovery` | `tcp_mask`、`udp_mask`（健康检查允许的腿）、`udp_up` / `udp_down`（大流量 UDP 的上下行腿）、`udp_direct`、`create_leg`（新连接将建立于哪条腿），以及每条腿的 `paths`：`healthy`（TCP）、`udp_healthy`、`udp_capable`、应答时长、`udp_rtt_us`、不可用次数，以及 UDP 探测结果：启动以来的 `udp_probes` / `udp_probes_lost`、最近 64 次的 `udp_probes_recent` / `udp_probes_recent_lost`（该腿小数据报的往返丢包率）；启用 `small_flow_datagrams` 时还有 `datagram_loss_out_pct`（客户端数据报的丢失率，由确认得出）和 `datagram_rate_in_mbps`（该腿送达一批服务端数据报的速率，服务端按它限速）、`datagram_srtt_ms` / `datagram_rttvar_ms`（本端在该腿上从确认测得的数据报往返时间及其偏差） |
 | `node.memory` | `tx_bytes`、`rx_bytes`、`reserved_bytes`、`cached_bytes`、`active_senders`、`active_receivers`、`receive_share_bytes`、`pressure_threshold_bytes` 及各自峰值 |
 | `logical` | `state`（`small`、`bulk`、`failover`、`idle` 或 `unavailable`）、`upload_states` / `download_states`（各状态的连接数：`small`、`bulk`、`failover`、`unknown`）、`copy_cumulative`、`udp`（`associations`、`small_up`、`bulk_up`、`direct`）、`last_bulk`、`top_flows`（速率最高的 10 条连接：各方向状态及在每条腿上的速率） |

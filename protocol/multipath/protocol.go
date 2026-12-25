@@ -18,7 +18,7 @@ var (
 )
 
 const (
-	helloVersion      byte = 16 // equal legs with per-direction modes
+	helloVersion      byte = 17 // equal legs, per-direction modes and authenticated UDP challenges
 	helloFlagStatus   byte = 1 << 0
 	helloFlagRecovery byte = 1 << 1
 	helloFlagControl  byte = 1 << 2
@@ -147,7 +147,7 @@ func (r helloRejectReason) String() string {
 	case helloRejectPolicy:
 		return "invalid multipath session policy"
 	case helloRejectVersion:
-		return "unsupported protocol version (both endpoints must use v16)"
+		return fmt.Sprintf("unsupported protocol version (both endpoints must use v%d)", helloVersion)
 	case helloRejectAuthentication:
 		return "authentication failed (check psk on both endpoints, and that their clocks differ by less than 2 minutes)"
 	default:

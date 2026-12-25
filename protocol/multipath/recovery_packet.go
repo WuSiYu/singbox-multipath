@@ -1,6 +1,8 @@
 package multipath
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -35,6 +37,11 @@ const (
 	recoveryUDPAck     = 9
 	recoveryUDPParity  = 10
 	datagramCounter    = 4
+	// An authenticated UDP challenge (UDPPing / UDPPong when psk is set)
+	// carries an 8-byte Unix timestamp and a 16-byte truncated HMAC-SHA256
+	// over the 64-byte SMU8 header plus timestamp.
+	recoveryUDPAuthTagSize = 16
+	recoveryUDPAuthSize    = 8 + recoveryUDPAuthTagSize
 	// maxFeedbackDatagram is a feedback frame with its SACKs, per-leg
 	// acknowledgements and leg reports.
 	maxFeedbackDatagram = maxFlowSize + 1 + maxFlowSACKs*flowNACKSize + 1 + maxLegs*ackBlockSize + 1 + maxLegs*legReportSize
@@ -161,12 +168,18 @@ func (d recoveryDatagram) encode() ([]byte, error) {
 	if len(address) > 256 || len(d.data) > limit {
 		return nil, errors.New("invalid recovery datagram length")
 	}
+	if d.kind != recoveryUDPData && !countedKind(d.kind) {
+		authOK := (d.kind == recoveryUDPPing || d.kind == recoveryUDPPong) && len(d.data) == recoveryUDPAuthSize
+		if d.kind < recoveryUDPPing || d.kind > recoveryUDPClose || (len(d.data) != 0 && !authOK) || d.offset != 0 || d.total != 0 {
+			return nil, errors.New("invalid recovery control")
+		}
+	}
 	counter := 0
 	if countedKind(d.kind) {
 		counter = datagramCounter
 	}
 	p := make([]byte, recoveryUDPHeader+len(address)+counter+len(d.data))
-	copy(p, "SMU7")
+	copy(p, "SMU8")
 	p[4], p[5] = d.kind, d.leg
 	copy(p[6:22], d.group[:])
 	copy(p[22:38], d.session[:])
@@ -187,8 +200,47 @@ func (d recoveryDatagram) encode() ([]byte, error) {
 	return p, nil
 }
 
+func (d recoveryDatagram) encodeAuthenticated(psk string, now time.Time) ([]byte, error) {
+	if d.kind != recoveryUDPPing && d.kind != recoveryUDPPong {
+		return nil, errors.New("invalid authenticated recovery datagram kind")
+	}
+	var auth [recoveryUDPAuthSize]byte
+	binary.BigEndian.PutUint64(auth[:8], uint64(now.Unix()))
+	d.data = auth[:]
+	p, err := d.encode()
+	if err != nil {
+		return nil, err
+	}
+	var sum [sha256.Size]byte
+	mac := hmac.New(sha256.New, []byte(psk))
+	mac.Write(p[:recoveryUDPHeader+8])
+	mac.Sum(sum[:0])
+	copy(p[recoveryUDPHeader+8:], sum[:recoveryUDPAuthTagSize])
+	return p, nil
+}
+
+func verifyRecoveryUDPAuth(raw []byte, psk string, now time.Time, checkSkew bool) bool {
+	if len(raw) != recoveryUDPHeader+recoveryUDPAuthSize {
+		return false
+	}
+	var sum [sha256.Size]byte
+	mac := hmac.New(sha256.New, []byte(psk))
+	mac.Write(raw[:recoveryUDPHeader+8])
+	mac.Sum(sum[:0])
+	if !hmac.Equal(sum[:recoveryUDPAuthTagSize], raw[recoveryUDPHeader+8:]) {
+		return false
+	}
+	if checkSkew {
+		at := time.Unix(int64(binary.BigEndian.Uint64(raw[recoveryUDPHeader:recoveryUDPHeader+8])), 0)
+		if skew := now.Sub(at); skew > helloAuthSkew || skew < -helloAuthSkew {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeRecoveryDatagram(p []byte) (d recoveryDatagram, err error) {
-	if len(p) < recoveryUDPHeader || string(p[:4]) != "SMU7" || p[5] >= maxLegs {
+	if len(p) < recoveryUDPHeader || string(p[:4]) != "SMU8" || p[5] >= maxLegs {
 		return d, errors.New("invalid recovery datagram")
 	}
 	d.kind, d.leg = p[4], p[5]
@@ -235,7 +287,8 @@ func decodeRecoveryDatagram(p []byte) (d recoveryDatagram, err error) {
 		return d, nil
 	}
 	if d.kind != recoveryUDPData {
-		if d.kind < recoveryUDPPing || d.kind > recoveryUDPClose || n != 0 || len(d.data) != 0 || d.offset != 0 || d.total != 0 {
+		authOK := (d.kind == recoveryUDPPing || d.kind == recoveryUDPPong) && len(d.data) == recoveryUDPAuthSize
+		if d.kind < recoveryUDPPing || d.kind > recoveryUDPClose || n != 0 || (len(d.data) != 0 && !authOK) || d.offset != 0 || d.total != 0 {
 			return d, errors.New("invalid recovery control")
 		}
 		return d, nil

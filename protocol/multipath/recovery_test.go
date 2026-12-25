@@ -9,10 +9,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sagernet/sing-box/common/listener"
+	"github.com/sagernet/sing-box/log"
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common/buf"
 	"github.com/sagernet/sing/common/json"
+	"github.com/sagernet/sing/common/json/badoption"
 	M "github.com/sagernet/sing/common/metadata"
+	N "github.com/sagernet/sing/common/network"
 )
 
 func TestRecoveryDurations(t *testing.T) {
@@ -472,5 +476,149 @@ func TestRecoveryUDPSequenceRestart(t *testing.T) {
 	}
 	if !read(high - 1<<40 + 1) {
 		t.Fatal("the window did not start over")
+	}
+}
+
+func TestRecoveryUDPChallengeAuth(t *testing.T) {
+	now := time.Unix(1_750_000_000, 0)
+	group := [16]byte{0xaa, 0xbb, 0xcc, 0xdd}
+	state := recoveryState{epoch: 3, mask: 3, udp: 0, udpMask: 3, udpDown: 1}
+	ping := recoveryDatagram{kind: recoveryUDPPing, leg: 0, group: group, state: state, seq: 100}
+
+	signed, err := ping.encodeAuthenticated("correct-psk", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(signed) != recoveryUDPHeader+recoveryUDPAuthSize {
+		t.Fatalf("signed ping size = %d, want %d", len(signed), recoveryUDPHeader+recoveryUDPAuthSize)
+	}
+	if !verifyRecoveryUDPAuth(signed, "correct-psk", now.Add(time.Minute), true) {
+		t.Fatal("valid signed ping rejected")
+	}
+	if verifyRecoveryUDPAuth(signed, "wrong-psk", now, true) {
+		t.Fatal("wrong PSK accepted")
+	}
+	if verifyRecoveryUDPAuth(signed, "correct-psk", now.Add(helloAuthSkew+time.Second), true) ||
+		verifyRecoveryUDPAuth(signed, "correct-psk", now.Add(-helloAuthSkew-time.Second), true) {
+		t.Fatal("ping outside clock skew accepted")
+	}
+	for _, flip := range []int{4, 5, 6, 45, 55, 63, 64, len(signed) - 1} {
+		tampered := append([]byte(nil), signed...)
+		tampered[flip] ^= 1
+		if verifyRecoveryUDPAuth(tampered, "correct-psk", now, true) {
+			t.Fatalf("tampered byte %d accepted", flip)
+		}
+	}
+
+	// End-to-end Inbound.NewPacket source-binding protection when psk is set.
+	budget := newMemoryBudget(16<<20, false)
+	inConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inConn.Close()
+	loopback := badoption.Addr(netip.MustParseAddr("127.0.0.1"))
+	in := &Inbound{
+		cfg:            coreConfig{Memory: budget},
+		psk:            "correct-psk",
+		clock:          func() time.Time { return now },
+		sessions:       make(map[[16]byte]*serverSession),
+		recoveryGroups: make(map[[16]byte]*recoveryServerGroup),
+	}
+	in.listener = listener.New(listener.Options{
+		Context:       context.Background(),
+		Logger:        log.NewNOPFactory().Logger(),
+		Network:       []string{N.NetworkUDP},
+		Listen:        option.ListenOptions{Listen: &loopback},
+		PacketHandler: in,
+	})
+	if err = in.listener.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer in.listener.Close()
+	g := &recoveryServerGroup{
+		i:             in,
+		id:            group,
+		packets:       make(map[[16]byte]*recoveryPacketConn),
+		closedPackets: make(map[[16]byte]time.Time),
+		closedTCP:     make(map[[16]byte]time.Time),
+		lease:         2 * time.Minute,
+	}
+	g.policy.update(recoveryState{epoch: 1, mask: 3, udpMask: 3})
+	in.recoveryGroups[group] = g
+
+	legitSource := M.ParseSocksaddr(inConn.LocalAddr().String())
+	attackerSource := M.SocksaddrFrom(netip.MustParseAddr("198.51.100.99"), 44444)
+
+	// Attacker knowing Group ID tries unsigned, wrong-PSK and expired UDPPing
+	// with huge seq and malicious recoveryState.
+	malicious := recoveryDatagram{
+		kind:  recoveryUDPPing,
+		leg:   0,
+		group: group,
+		state: recoveryState{epoch: 999, mask: 1, udp: 0, udpMask: 1, udpDown: 0},
+		seq:   ^uint64(0),
+	}
+	unsignedRaw, err := malicious.encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongPSKRaw, err := malicious.encodeAuthenticated("wrong-psk", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expiredRaw, err := malicious.encodeAuthenticated("correct-psk", now.Add(-helloAuthSkew-10*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, pkt := range [][]byte{unsignedRaw, wrongPSKRaw, expiredRaw} {
+		in.NewPacket(buf.As(append([]byte(nil), pkt...)), attackerSource)
+	}
+	g.mu.Lock()
+	if g.sources[0].IsValid() || g.sourceSequence[0] != 0 || !g.lastSeen.IsZero() {
+		g.mu.Unlock()
+		t.Fatalf("forged UDPPing mutated server group state: source=%v seq=%d lastSeen=%v", g.sources[0], g.sourceSequence[0], g.lastSeen)
+	}
+	g.mu.Unlock()
+	if g.policy.snapshot().epoch != 1 {
+		t.Fatalf("forged UDPPing mutated group policy: %+v", g.policy.snapshot())
+	}
+
+	// Legitimate client UDPPing binds g.sources[0], and a forged high-seq
+	// UDPPing still cannot hijack it afterwards.
+	in.NewPacket(buf.As(append([]byte(nil), signed...)), legitSource)
+	in.NewPacket(buf.As(append([]byte(nil), wrongPSKRaw...)), attackerSource)
+	g.mu.Lock()
+	boundSource, boundSeq := g.sources[0], g.sourceSequence[0]
+	g.mu.Unlock()
+	if boundSource != legitSource || boundSeq != 100 {
+		t.Fatalf("source binding = (%v, %d), want (%v, 100)", boundSource, boundSeq, legitSource)
+	}
+	pongBuf := make([]byte, 256)
+	_ = inConn.SetReadDeadline(time.Now().Add(time.Second))
+	n, err := inConn.Read(pongBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pongRaw := pongBuf[:n]
+	pong, err := decodeRecoveryDatagram(pongRaw)
+	if err != nil || pong.kind != recoveryUDPPong || pong.seq != 100 || !verifyRecoveryUDPAuth(pongRaw, "correct-psk", now, false) || verifyRecoveryUDPAuth(pongRaw, "wrong-psk", now, false) {
+		t.Fatalf("invalid authenticated UDPPong: %+v err=%v", pong, err)
+	}
+
+	// Legitimate NAT rebind with higher seq and valid PSK updates source.
+	rebindSource := M.SocksaddrFrom(netip.MustParseAddr("127.0.0.1"), legitSource.Port+1)
+	rebindPing := ping
+	rebindPing.seq = 101
+	rebindRaw, err := rebindPing.encodeAuthenticated("correct-psk", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	in.NewPacket(buf.As(rebindRaw), rebindSource)
+	g.mu.Lock()
+	boundSource, boundSeq = g.sources[0], g.sourceSequence[0]
+	g.mu.Unlock()
+	if boundSource != rebindSource || boundSeq != 101 {
+		t.Fatalf("NAT rebind = (%v, %d), want (%v, 101)", boundSource, boundSeq, rebindSource)
 	}
 }

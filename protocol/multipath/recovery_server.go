@@ -123,7 +123,8 @@ func (i *Inbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 	if !i.sourceAllowed(source) {
 		return
 	}
-	d, err := decodeRecoveryDatagram(buffer.Bytes())
+	raw := buffer.Bytes()
+	d, err := decodeRecoveryDatagram(raw)
 	if err != nil {
 		return
 	}
@@ -133,6 +134,16 @@ func (i *Inbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 	}
 	if d.kind == recoveryUDPPong {
 		return
+	}
+	var authNow time.Time
+	if d.kind == recoveryUDPPing && i.psk != "" {
+		authNow = time.Now()
+		if i.clock != nil {
+			authNow = i.clock()
+		}
+		if !verifyRecoveryUDPAuth(raw, i.psk, authNow, true) {
+			return
+		}
 	}
 	g.mu.Lock()
 	if g.closed {
@@ -154,8 +165,14 @@ func (i *Inbound) NewPacket(buffer *buf.Buffer, source M.Socksaddr) {
 	g.policy.update(d.state)
 	switch d.kind {
 	case recoveryUDPPing:
-		d.kind = recoveryUDPPong
-		_ = g.writeTo(d, source)
+		reply := d
+		reply.kind = recoveryUDPPong
+		reply.data = nil
+		if i.psk != "" {
+			_ = g.writeAuthenticatedTo(reply, source, i.psk, authNow)
+		} else {
+			_ = g.writeTo(reply, source)
+		}
 	case recoveryUDPData:
 		g.receive(d, source)
 	case recoveryUDPClose:
@@ -267,12 +284,24 @@ func (g *recoveryServerGroup) writeTo(d recoveryDatagram, source M.Socksaddr) er
 	if err != nil {
 		return err
 	}
+	return g.writeRawTo(p, source)
+}
+
+func (g *recoveryServerGroup) writeAuthenticatedTo(d recoveryDatagram, source M.Socksaddr, psk string, now time.Time) error {
+	p, err := d.encodeAuthenticated(psk, now)
+	if err != nil {
+		return err
+	}
+	return g.writeRawTo(p, source)
+}
+
+func (g *recoveryServerGroup) writeRawTo(p []byte, source M.Socksaddr) error {
 	// Written to the socket directly: the listener's packet writer queues
 	// 64 datagrams for all clients and silently drops the rest, which a
 	// burst of copies (fragments times legs) or of relay replies overflows,
 	// taking challenge replies with it.
 	if conn := g.i.listener.UDPConn(); conn != nil && source.IsIP() {
-		_, err = conn.WriteToUDPAddrPort(p, source.AddrPort())
+		_, err := conn.WriteToUDPAddrPort(p, source.AddrPort())
 		return err
 	}
 	return g.i.listener.PacketWriter().WritePacket(buf.As(p), source)

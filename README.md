@@ -24,7 +24,7 @@ OpenWrt 用户可配合 [luci-app-homeproxy-multipath](https://github.com/WuSiYu
 
 每条腿的 child outbound 都必须能够到达同一个 Multipath 服务端。中间可以使用普通 sing-box 节点或其他兼容代理，无需修改中间节点；服务端再通过自己的路由访问目标。服务端端口须同时放行 TCP 和 UDP。
 
-**Multipath 不加密数据，未加保护的监听端口会被任何能访问它的人用来转发流量。** 请在两端配置相同的 `psk`（每个握手都经 HMAC-SHA256 认证并防重放），并在服务端用 `allowed_ips` 或防火墙限制来源；数据加密由 child 协议或私有链路负责。双端须使用协议 v16，它与 beta10–12（v14）和多腿原型（v15）都不兼容；版本不一致时服务端会明确拒绝，日志提示两端同时升级。
+**Multipath 不加密数据，未加保护的监听端口会被任何能访问它的人用来转发流量。** 请在两端配置相同的 `psk`（每个 TCP 握手和 UDP 路径挑战都经 HMAC-SHA256 认证并防重放），并在服务端用 `allowed_ips` 或防火墙限制来源；数据加密由 child 协议或私有链路负责。双端须使用协议 v17，它与 v16、beta10–12（v14）和多腿原型（v15）都不兼容；版本不一致时服务端会明确拒绝，日志提示两端同时升级。
 
 以下是配置片段，需合并到现有 sing-box 配置。客户端仍需配置本地入站，并把需要聚合的流量路由到 `mp-out`。示例中两条腿分别绑定两个 WAN 接口，直连到服务端；请替换接口、地址和密钥。多条腿走同一出口时无法聚合多条线路。
 
@@ -148,7 +148,7 @@ child 可以是任何支持 TCP 的 outbound，例如加密的 Shadowsocks、Hys
 | `memory_limit` | 本机每个 MP inbound/outbound 的共享预算；不协商、不被对端覆盖。省略/0 为 `min(512 MiB, 可用内存 × 0.5)`，Linux 同时考虑 cgroup 剩余额度。不是 RSS 或 child 缓冲上限。 | `0`、`"256MB"` |
 | `handshake_timeout` | 各主机独立的腿握手时限；默认 10 秒，范围 1–60 秒。 | `"10s"` |
 | `listen`、`listen_port` | 仅服务端，标准 sing-box TCP/UDP 监听字段；TCP 和 UDP 都须可达。 | `"::"`、`39000` |
-| 服务端 `psk` | 与客户端一致的预共享密钥；设置后拒绝未认证或签名错误的 hello。 | `"a-long-random-string"` |
+| 服务端 `psk` | 与客户端一致的预共享密钥；设置后拒绝未认证或签名错误的 TCP hello 与 UDP 路径挑战。 | `"a-long-random-string"` |
 | 服务端 `allowed_ips` | 只接受这些来源前缀（或单个地址）的 child 连接和 UDP 中继报文；为空时不限制。 | `["198.51.100.0/24"]` |
 | 服务端 `tcp_fast_open` | 服务端 TCP socket 选项。 | `true`、`false` |
 
@@ -156,9 +156,9 @@ child 可以是任何支持 TCP 的 outbound，例如加密的 Shadowsocks、Hys
 
 容量字符串使用整数和二进制单位：`"2MB"`、`"2 MB"` 都是 2,097,152 字节；支持不区分大小写的 `B`、`K/KB`、`M/MB` 至 `E/EB`，**不接受 `KiB/MiB` 或小数**。速率单位 Mbps 是每秒 1,000,000 bit。1 GiB 主机可从 `"memory_limit": "256MB"` 起步。内存分区和自动 Go 软限制见[内存机制](docs/multipath.zh-CN.md#内存与反压)。
 
-### 升级到 v16
+### 升级到 v17
 
-- **不兼容，两端须同时升级**：协议 v16 与 beta10–12（v14）和多腿原型（v15）都不兼容，也不再回退到 v14。版本不一致时连接失败，日志提示两端同时升级，状态文件的 `server_protocol` 为 -1。状态文件升到 schema 6（LuCI 须同步升级）。
+- **不兼容，两端须同时升级**：协议 v17（含 `SMU8` UDP 挑战认证）与 v16、beta10–12（v14）和多腿原型（v15）都不兼容，也不回退到旧版本。版本不一致时连接失败，日志提示两端同时升级，状态文件的 `server_protocol` 为 -1。状态文件仍为 schema 6。
 - **旧字段报错**：客户端的 `outbounds`、`preferred`、`udp_outbound`、`saving_outbounds`、`udp_redundancy_mbps`、`failover_enabled`、`upload`、`download` 会直接报错，并说明替代写法。
 - **行为变化**：故障接管始终开启，服务端端口须同时放行 TCP 和 UDP；`frame_size` 默认 64 KiB → 32 KiB；`small_flow_mbps` 默认 24，即新连接先在每条 `all`/`small` 腿上各发一份，不需要时可设为 0。
 - **服务端配置不变**。
@@ -214,7 +214,7 @@ On OpenWrt, [luci-app-homeproxy-multipath](https://github.com/WuSiYu/luci-app-ho
 
 Every leg's child outbound must reach the same Multipath server, which uses its own routing to reach application destinations. Intermediate nodes may be ordinary, unmodified proxy nodes. The server port must accept both TCP and UDP.
 
-**Multipath does not encrypt data, and an unprotected listener lets anyone who can reach it relay traffic.** Configure the same `psk` on both endpoints (every handshake is then authenticated with HMAC-SHA256 and replay-checked) and restrict sources on the server with `allowed_ips` or a firewall; encryption is the job of the child protocols or private links. Both endpoints must run protocol v16, which is compatible with neither beta10–12 (v14) nor the multi-leg prototype (v15); a version mismatch is rejected explicitly and the log asks to upgrade both endpoints.
+**Multipath does not encrypt data, and an unprotected listener lets anyone who can reach it relay traffic.** Configure the same `psk` on both endpoints (every TCP handshake and UDP path challenge is then authenticated with HMAC-SHA256 and replay-checked) and restrict sources on the server with `allowed_ips` or a firewall; encryption is the job of the child protocols or private links. Both endpoints must run protocol v17, which is not compatible with v16, beta10–12 (v14) or the multi-leg prototype (v15); a version mismatch is rejected explicitly and the log asks to upgrade both endpoints.
 
 These are configuration fragments to merge into an existing sing-box configuration. Add a client inbound and route the desired traffic to `mp-out`. The example binds the two legs to two WAN interfaces and connects them directly to the server; replace interfaces, addresses and the key. Legs leaving through the same uplink cannot aggregate several lines.
 
@@ -338,7 +338,7 @@ These fields are set **only on the client**, shared by both directions and appli
 | `memory_limit` | Shared budget of each local Multipath inbound/outbound; never negotiated. Omitted/0 means `min(512 MiB, available memory × 0.5)`, with cgroup headroom on Linux. Not an RSS or child-buffer cap. | `0`, `"256MB"` |
 | `handshake_timeout` | Leg handshake deadline on each host, default 10 s, range 1–60 s. | `"10s"` |
 | `listen`, `listen_port` | Server only; standard sing-box TCP/UDP listen fields. Both TCP and UDP must be reachable. | `"::"`, `39000` |
-| Server `psk` | Pre-shared key matching the client; unauthenticated or wrongly signed hellos are rejected. | `"a-long-random-string"` |
+| Server `psk` | Pre-shared key matching the client; unauthenticated or wrongly signed TCP hellos and UDP path challenges are rejected. | `"a-long-random-string"` |
 | Server `allowed_ips` | Accept child connections and UDP relay datagrams only from these source prefixes (or single addresses); empty means unrestricted. | `["198.51.100.0/24"]` |
 | Server `tcp_fast_open` | Server TCP socket option. | `true`, `false` |
 
@@ -346,9 +346,9 @@ A server without `psk` or `allowed_ips` listening on a non-private address logs 
 
 Memory strings use integers with binary units: `"2MB"` and `"2 MB"` both mean 2,097,152 bytes. Case-insensitive `B`, `K`/`KB`, `M`/`MB` through `E`/`EB` are accepted; `KiB`/`MiB` and fractions are not. Mbps means 1,000,000 bits per second. On a 1 GiB host, start with `"memory_limit": "256MB"`. The memory regions and the automatic Go soft limit are described in [Memory and backpressure](docs/multipath.md#memory-and-backpressure).
 
-### Upgrading to v16
+### Upgrading to v17
 
-- **Breaking: upgrade both endpoints together.** Protocol v16 is compatible with neither beta10–12 (v14) nor the multi-leg prototype (v15), and there is no fallback to v14. A version mismatch fails the connection, the log asks to upgrade both endpoints and the status file reports `server_protocol` -1. The status file is schema 6 (upgrade LuCI as well).
+- **Breaking: upgrade both endpoints together.** Protocol v17 (including `SMU8` authenticated UDP challenges) is not compatible with v16, beta10–12 (v14) or the multi-leg prototype (v15), with no fallback. A version mismatch fails the connection, the log asks to upgrade both endpoints and the status file reports `server_protocol` -1. The status file remains schema 6.
 - **Old fields are errors:** the client fields `outbounds`, `preferred`, `udp_outbound`, `saving_outbounds`, `udp_redundancy_mbps`, `failover_enabled`, `upload` and `download` fail with an error naming the replacement.
 - **Changed behavior:** failover is always on, so the server port must accept TCP and UDP; `frame_size` defaults to 32 KiB instead of 64 KiB; `small_flow_mbps` defaults to 24, so new connections start with a copy on every `all`/`small` leg (set 0 to turn this off).
 - **Server configuration is unchanged.**
