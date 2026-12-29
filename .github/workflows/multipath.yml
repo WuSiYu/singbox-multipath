@@ -66,7 +66,7 @@ jobs:
           go-version: 1.26.12
       - name: Build
         shell: bash
-        run: go build -tags "$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)" ./cmd/sing-box
+        run: go build -tags "$(cat release/DEFAULT_BUILD_TAGS_WINDOWS)" -ldflags "$(cat release/LDFLAGS)" ./cmd/sing-box
       - name: Unit tests
         shell: bash
         run: go test -count=1 -tags with_quic -short ./protocol/multipath/... ./option/
