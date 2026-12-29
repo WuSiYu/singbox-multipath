@@ -11,6 +11,7 @@ import (
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/dialer"
 	"github.com/sagernet/sing-box/option"
+	"github.com/sagernet/sing-box/transport/device"
 	"github.com/sagernet/sing-tun"
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
@@ -29,37 +30,28 @@ const (
 
 type systemDevice struct {
 	baseDevice
-	stateAccess  sync.RWMutex
-	options      DeviceOptions
-	dialer       N.Dialer
-	device       tun.Tun
-	inet4Address netip.Addr
-	inet6Address netip.Addr
-	closed       bool
+	stateAccess   sync.RWMutex
+	options       DeviceOptions
+	dialer        N.Dialer
+	device        tun.Tun
+	readLoopDone  chan struct{}
+	interfaceName string
+	reconfiguring bool
+	inet4Address  netip.Addr
+	inet6Address  netip.Addr
+	closed        bool
 }
 
-func newSystemDevice(options DeviceOptions) (*systemDevice, error) {
-	if options.Name == "" {
-		options.Name = tun.CalculateInterfaceName("ovpn")
-	}
+func newSystemDevice(options DeviceOptions) *systemDevice {
 	if options.MTU == 0 {
 		options.MTU = DefaultMTU
-	}
-	interfaceDialer, err := dialer.NewDefault(options.Context, option.DialerOptions{
-		AbstractDialerOptions: option.AbstractDialerOptions{
-			BindInterface: options.Name,
-		},
-	})
-	if err != nil {
-		return nil, err
 	}
 	inet4Address, inet6Address := firstAddresses(options.Configuration.Address)
 	return &systemDevice{
 		options:      options,
-		dialer:       interfaceDialer,
 		inet4Address: inet4Address,
 		inet6Address: inet6Address,
-	}, nil
+	}
 }
 
 func (d *systemDevice) Start() error {
@@ -76,8 +68,17 @@ func (d *systemDevice) startLocked() error {
 		return nil
 	}
 	tunOptions := d.buildTunOptions()
-	tunInterface, err := tun.New(tunOptions)
+	tunInterface, err := device.OpenTun(&tunOptions, "ovpn", d.interfaceName)
 	if err != nil {
+		return err
+	}
+	interfaceDialer, err := dialer.NewDefault(d.options.Context, option.DialerOptions{
+		AbstractDialerOptions: option.AbstractDialerOptions{
+			BindInterface: tunOptions.Name,
+		},
+	})
+	if err != nil {
+		tunInterface.Close()
 		return err
 	}
 	err = tunInterface.Start()
@@ -86,8 +87,16 @@ func (d *systemDevice) startLocked() error {
 		return err
 	}
 	d.device = tunInterface
-	d.options.Logger.Info("started at ", d.options.Name)
-	go d.readLoop(tunInterface, int(d.options.MTU))
+	d.dialer = interfaceDialer
+	d.interfaceName = tunOptions.Name
+	d.options.Logger.Info("started at ", tunOptions.Name)
+	readLoopDone := make(chan struct{})
+	d.readLoopDone = readLoopDone
+	mtu := int(d.options.MTU)
+	go func() {
+		d.readLoop(tunInterface, mtu)
+		close(readLoopDone)
+	}()
 	return nil
 }
 
@@ -247,6 +256,9 @@ func (d *systemDevice) UpdateConfiguration(configuration Configuration) error {
 	d.options.MTU = updatedMTU
 	d.options.Configuration = configuration
 	if d.device == nil {
+		if d.interfaceName != "" {
+			return d.startLocked()
+		}
 		inet4Address, inet6Address := firstAddresses(configuration.Address)
 		d.inet4Address = inet4Address
 		d.inet6Address = inet6Address
@@ -254,8 +266,15 @@ func (d *systemDevice) UpdateConfiguration(configuration Configuration) error {
 	}
 	if !slices.Equal(previousConfiguration.Address, configuration.Address) ||
 		previousMTU != updatedMTU {
-		d.device.Close()
+		oldDevice := d.device
+		readLoopDone := d.readLoopDone
 		d.device = nil
+		d.reconfiguring = true
+		d.stateAccess.Unlock()
+		oldDevice.Close()
+		<-readLoopDone
+		d.stateAccess.Lock()
+		d.reconfiguring = false
 		return d.startLocked()
 	}
 	return nil
@@ -274,8 +293,12 @@ func (d *systemDevice) WriteInboundBuffers(packetBuffers []*buf.Buffer) error {
 func (d *systemDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
 	d.stateAccess.RLock()
 	tunInterface := d.device
+	reconfiguring := d.reconfiguring
 	d.stateAccess.RUnlock()
 	if tunInterface == nil {
+		if reconfiguring {
+			return nil
+		}
 		return E.New("system device is not ready")
 	}
 	linuxTUN, isLinuxTUN := tunInterface.(tun.LinuxTUN)
@@ -317,8 +340,12 @@ func (d *systemDevice) writeBuffers(packetBuffers []*buf.Buffer) error {
 func (d *systemDevice) writePacket(packet []byte) error {
 	d.stateAccess.RLock()
 	tunInterface := d.device
+	reconfiguring := d.reconfiguring
 	d.stateAccess.RUnlock()
 	if tunInterface == nil {
+		if reconfiguring {
+			return nil
+		}
 		return E.New("system device is not ready")
 	}
 	if tun.PacketOffset == 0 {
@@ -332,18 +359,32 @@ func (d *systemDevice) writePacket(packet []byte) error {
 	return err
 }
 
-func (d *systemDevice) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (d *systemDevice) interfaceDialer(destination M.Socksaddr) (N.Dialer, error) {
 	if !destination.Addr.IsValid() {
 		return nil, E.New("invalid non-IP destination")
 	}
-	return d.dialer.DialContext(ctx, network, destination)
+	d.stateAccess.RLock()
+	defer d.stateAccess.RUnlock()
+	if d.device == nil {
+		return nil, E.New("system device is not ready")
+	}
+	return d.dialer, nil
+}
+
+func (d *systemDevice) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+	interfaceDialer, err := d.interfaceDialer(destination)
+	if err != nil {
+		return nil, err
+	}
+	return interfaceDialer.DialContext(ctx, network, destination)
 }
 
 func (d *systemDevice) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
-	if !destination.Addr.IsValid() {
-		return nil, E.New("invalid non-IP destination")
+	interfaceDialer, err := d.interfaceDialer(destination)
+	if err != nil {
+		return nil, err
 	}
-	return d.dialer.ListenPacket(ctx, destination)
+	return interfaceDialer.ListenPacket(ctx, destination)
 }
 
 func (d *systemDevice) PortAddresses() (netip.Addr, netip.Addr) {

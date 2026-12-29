@@ -67,14 +67,9 @@ func NewTCPRaw(adapter dns.TransportAdapter, dialer N.Dialer, serverAddr M.Socks
 			}
 			return conn, nil
 		},
-		write: func(conn net.Conn, message *mDNS.Msg, queryId uint16) error {
-			return WriteMessage(conn, queryId, message)
-		},
-		readNext: func(conn net.Conn) (*mDNS.Msg, error) {
-			return ReadMessage(conn)
-		},
 		retryReadError: true,
 		probeReuse:     true,
+		tcpKeepalive:   true,
 	})
 	return t
 }
@@ -122,37 +117,59 @@ func setConnDeadline(ctx context.Context, conn net.Conn, needClose bool) func() 
 }
 
 func ReadMessage(reader io.Reader) (*mDNS.Msg, error) {
+	message, _, _, err := readMessage(reader)
+	return message, err
+}
+
+func readMessage(reader io.Reader) (*mDNS.Msg, time.Duration, bool, error) {
 	var responseLen uint16
 	err := binary.Read(reader, binary.BigEndian, &responseLen)
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	if responseLen < 10 {
-		return nil, mDNS.ErrShortRead
+		return nil, 0, false, mDNS.ErrShortRead
 	}
 	buffer := buf.NewSize(int(responseLen))
 	defer buffer.Release()
 	_, err = buffer.ReadFullFrom(reader, int(responseLen))
 	if err != nil {
-		return nil, err
+		return nil, 0, false, err
 	}
 	var message mDNS.Msg
 	err = message.Unpack(buffer.Bytes())
-	return &message, err
+	if err != nil {
+		return &message, 0, false, err
+	}
+	var (
+		keepalive    time.Duration
+		hasKeepalive bool
+	)
+	if message.Response {
+		keepalive, hasKeepalive = dns.StripTCPKeepalive(&message)
+	}
+	return &message, keepalive, hasKeepalive, nil
 }
 
 func WriteMessage(writer io.Writer, messageId uint16, message *mDNS.Msg) error {
-	requestLen := message.Len()
-	buffer := buf.NewSize(3 + requestLen)
-	defer buffer.Release()
-	common.Must(binary.Write(buffer, binary.BigEndian, uint16(requestLen)))
-	exMessage := *message
+	return writeMessage(writer, messageId, message, false)
+}
+
+func writeMessage(writer io.Writer, messageId uint16, message *mDNS.Msg, tcpKeepalive bool) error {
+	exMessage := message.Copy()
 	exMessage.Id = messageId
+	if tcpKeepalive && !exMessage.Response {
+		dns.SetTCPKeepalive(exMessage, 0)
+	}
+	buffer := buf.NewSize(3 + exMessage.Len())
+	defer buffer.Release()
 	exMessage.Compress = true
+	lengthBuffer := buffer.Extend(2)
 	rawMessage, err := exMessage.PackBuffer(buffer.FreeBytes())
 	if err != nil {
 		return err
 	}
-	buffer.Truncate(2 + len(rawMessage))
+	binary.BigEndian.PutUint16(lengthBuffer, uint16(len(rawMessage)))
+	common.Must1(buffer.Write(rawMessage))
 	return common.Error(writer.Write(buffer.Bytes()))
 }

@@ -35,7 +35,10 @@ func NewTransport(ctx context.Context, logger log.ContextLogger, tag string, opt
 	if !inet4Range.IsValid() && !inet6Range.IsValid() {
 		return nil, E.New("at least one of inet4_range or inet6_range must be set")
 	}
-	store := NewStore(ctx, logger, inet4Range, inet6Range)
+	store, err := NewStore(ctx, logger, inet4Range, inet6Range)
+	if err != nil {
+		return nil, err
+	}
 	return &Transport{
 		TransportAdapter: dns.NewTransportAdapter(C.DNSTypeFakeIP, tag, nil),
 		logger:           logger,
@@ -62,7 +65,11 @@ func (t *Transport) Reset() {
 
 func (t *Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS.Msg, error) {
 	question := message.Question[0]
-	if question.Qtype != mDNS.TypeA && question.Qtype != mDNS.TypeAAAA {
+	switch question.Qtype {
+	case mDNS.TypeA, mDNS.TypeAAAA:
+	case mDNS.TypeHTTPS, mDNS.TypeSVCB:
+		return dns.FixedResponseStatus(message, mDNS.RcodeSuccess), nil
+	default:
 		return nil, E.New("only IP queries are supported by fakeip")
 	}
 	if question.Qtype == mDNS.TypeA && !t.inet4Enabled || question.Qtype == mDNS.TypeAAAA && !t.inet6Enabled {

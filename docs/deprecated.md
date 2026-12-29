@@ -4,6 +4,14 @@ icon: material/delete-alert
 
 # Deprecated Feature List
 
+## 1.14.10
+
+#### CCM and OCM services
+
+CCM and OCM services were removed in sing-box 1.14.10.
+
+This usage has no value; use ADE instead. Both services have long been unable to work properly and carry risks.
+
 ## 1.14.0
 
 #### Legacy `download_detour` remote rule-set option
@@ -51,7 +59,7 @@ Old fields will be removed in sing-box 1.16.0.
 #### `store_rdrc` cache file option
 
 `store_rdrc` cache file option is deprecated,
-check [Migration](../migration/#migrate-store-rdrc).
+check [Migration](../migration/#migrate-store_rdrc).
 
 Old fields will be removed in sing-box 1.16.0.
 

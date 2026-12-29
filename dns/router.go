@@ -194,7 +194,7 @@ func (r *Router) buildRules(startRules bool) ([]adapter.DNSRule, bool, dnsRuleMo
 			r.logger.Warn(warning)
 		}
 	}
-	err = validateEvaluateFakeIPRules(r.rawRules, r.transport)
+	err = validateRuleActionServers(r.rawRules, r.transport)
 	if err != nil {
 		return nil, false, dnsRuleModeFlags{}, err
 	}
@@ -1119,17 +1119,32 @@ func (r *Router) prepareExchange(ctx context.Context, message *mDNS.Msg) (*dnsEx
 }
 
 func (r *Router) recordReverseMapping(message *mDNS.Msg, response *mDNS.Msg, transport adapter.DNSTransport) {
-	if r.dnsReverseMapping != nil && len(message.Question) > 0 && response != nil && len(response.Answer) > 0 {
-		if transport == nil || transport.Type() != C.DNSTypeFakeIP {
-			for _, answer := range response.Answer {
-				switch record := answer.(type) {
-				case *mDNS.A:
-					r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.A), FqdnToDomain(record.Hdr.Name), time.Duration(record.Hdr.Ttl)*time.Second)
-				case *mDNS.AAAA:
-					r.dnsReverseMapping.AddWithLifetime(M.AddrFromIP(record.AAAA), FqdnToDomain(record.Hdr.Name), time.Duration(record.Hdr.Ttl)*time.Second)
-				}
-			}
+	if r.dnsReverseMapping == nil || len(message.Question) == 0 || response == nil || response.Rcode != mDNS.RcodeSuccess {
+		return
+	}
+	if transport != nil && transport.Type() == C.DNSTypeFakeIP {
+		return
+	}
+	domain := FqdnToDomain(message.Question[0].Name)
+	for _, answer := range response.Answer {
+		var address netip.Addr
+		switch record := answer.(type) {
+		case *mDNS.A:
+			address = M.AddrFromIP(record.A)
+		case *mDNS.AAAA:
+			address = M.AddrFromIP(record.AAAA)
+		default:
+			continue
 		}
+		if !address.IsValid() {
+			continue
+		}
+		lifetime := time.Duration(max(answer.Header().Ttl, 1)) * time.Second
+		mappedDomain, expireAt, loaded := r.dnsReverseMapping.GetWithLifetime(address)
+		if loaded && mappedDomain == domain && time.Until(expireAt) >= lifetime {
+			continue
+		}
+		r.dnsReverseMapping.AddWithLifetime(address, domain, lifetime)
 	}
 }
 
@@ -1203,13 +1218,18 @@ func (r *Router) Exchange(ctx context.Context, message *mDNS.Msg, options adapte
 	} else if !exchangeCtx.legacyDNSMode {
 		exchangeResult := r.exchangeWithRules(ctx, exchangeCtx.rules, message, options, true)
 		response, transport, err = exchangeResult.response, exchangeResult.transport, exchangeResult.err
+		if err != nil && exchangeResult.rejectAction == nil {
+			r.logger.ErrorContext(ctx, E.Cause(err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+		}
 	} else {
 		response, transport, err = r.exchangeLegacy(ctx, exchangeCtx, message, options)
 	}
 	if err != nil {
 		return nil, err
 	}
-	r.recordReverseMapping(message, response, transport)
+	if !options.DisableReverseMapping {
+		r.recordReverseMapping(message, response, transport)
+	}
 	return response, nil
 }
 
@@ -1223,26 +1243,31 @@ func (r *Router) ExchangeAsync(ctx context.Context, message *mDNS.Msg, options a
 	if options.Transport != nil {
 		transport := options.Transport
 		r.client.ExchangeAsync(ctx, transport, message, r.finalizeExchangeOptions(options), nil, func(response *mDNS.Msg, exchangeErr error) {
-			r.finishExchangeAsync(message, transport, response, exchangeErr, callback)
+			r.finishExchangeAsync(message, options, transport, response, exchangeErr, callback)
 		})
 	} else if !exchangeCtx.legacyDNSMode {
 		r.exchangeWithRulesAsync(ctx, exchangeCtx.rules, message, options, true, func(result exchangeWithRulesResult) {
-			r.finishExchangeAsync(message, result.transport, result.response, result.err, callback)
+			if result.err != nil && result.rejectAction == nil {
+				r.logger.ErrorContext(ctx, E.Cause(result.err, "exchange failed for ", FormatQuestion(message.Question[0].String())))
+			}
+			r.finishExchangeAsync(message, options, result.transport, result.response, result.err, callback)
 		})
 	} else {
 		go func() {
 			response, transport, exchangeErr := r.exchangeLegacy(ctx, exchangeCtx, message, options)
-			r.finishExchangeAsync(message, transport, response, exchangeErr, callback)
+			r.finishExchangeAsync(message, options, transport, response, exchangeErr, callback)
 		}()
 	}
 }
 
-func (r *Router) finishExchangeAsync(message *mDNS.Msg, transport adapter.DNSTransport, response *mDNS.Msg, err error, callback func(response *mDNS.Msg, err error)) {
+func (r *Router) finishExchangeAsync(message *mDNS.Msg, options adapter.DNSQueryOptions, transport adapter.DNSTransport, response *mDNS.Msg, err error, callback func(response *mDNS.Msg, err error)) {
 	if err != nil {
 		callback(nil, err)
 		return
 	}
-	r.recordReverseMapping(message, response, transport)
+	if !options.DisableReverseMapping {
+		r.recordReverseMapping(message, response, transport)
+	}
 	callback(response, nil)
 }
 
@@ -1589,23 +1614,19 @@ func validateLegacyDNSModeDisabledRules(router adapter.Router, rules []option.DN
 	return warnings, nil
 }
 
-func validateEvaluateFakeIPRules(rules []option.DNSRule, transportManager adapter.DNSTransportManager) error {
-	if transportManager == nil {
-		return nil
-	}
+func validateRuleActionServers(rules []option.DNSRule, transportManager adapter.DNSTransportManager) error {
 	for i, rule := range rules {
-		if dnsRuleActionType(rule) != C.RuleActionTypeEvaluate {
-			continue
-		}
 		server := dnsRuleActionServer(rule)
 		if server == "" {
 			continue
 		}
 		transport, loaded := transportManager.Transport(server)
-		if !loaded || transport.Type() != C.DNSTypeFakeIP {
-			continue
+		if !loaded {
+			return E.New("dns rule[", i, "]: server not found: ", server)
 		}
-		return E.New("dns rule[", i, "]: evaluate action cannot use fakeip server: ", server)
+		if dnsRuleActionType(rule) == C.RuleActionTypeEvaluate && transport.Type() == C.DNSTypeFakeIP {
+			return E.New("dns rule[", i, "]: evaluate action cannot use fakeip server: ", server)
+		}
 	}
 	return nil
 }
@@ -1644,7 +1665,7 @@ func validateLegacyDNSModeDisabledDefaultRule(router adapter.Router, rule option
 	// rule_set entries are only rejected when every referenced set is pure-IP;
 	// mixed sets still fall through because their non-IP branches remain matchable
 	// before a DNS response is available.
-	if !rule.MatchResponse.IsEnabled() && len(rule.RuleSet) > 0 {
+	if !rule.MatchResponse.IsEnabled() && !rule.RuleSetIPCIDRMatchSource && len(rule.RuleSet) > 0 {
 		for _, tag := range rule.RuleSet {
 			metadata, err := lookupDNSRuleSetMetadata(router, tag, metadataOverrides)
 			if err != nil {

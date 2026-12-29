@@ -6,6 +6,10 @@ icon: material/file-code
 
 ## :material-graph: 要求
 
+### sing-box 1.14
+
+* Go 1.26.0 - ~
+
 ### sing-box 1.11
 
 * Go 1.23.1 - ~
@@ -37,14 +41,17 @@ make install
 
 ## :material-cog: 自定义构建
 
+使用 Go 1.27 或更高版本构建 sing-box 1.14 时，请在自定义构建标签中保留 `http2legacy`。
+直接运行 `go build` 或设置 `TAGS` 时不会自动包含默认标签。
+
 ```bash
-TAGS="tag_a tag_b" make
+TAGS="with_quic with_utls http2legacy" make
 ```
 
 or
 
 ```bash
-go build -tags "tag_a tag_b" ./cmd/sing-box
+go build -tags http2legacy ./cmd/sing-box
 ```
 
 ## :material-folder-settings: 构建标记
@@ -57,15 +64,14 @@ go build -tags "tag_a tag_b" ./cmd/sing-box
 | `with_wireguard`                   | :material-check:  | Build with WireGuard support, see [WireGuard outbound](/zh/configuration/outbound/wireguard/).                                                                                                                                                                                                                                    |
 | `with_utls`                        | :material-check:  | Build with [uTLS](https://github.com/refraction-networking/utls) support for TLS outbound, see [TLS](/zh/configuration/shared/tls#utls).                                                                                                                                                                                          |
 | `with_acme`                        | :material-check:  | Build with ACME TLS certificate issuer support, see [TLS](/zh/configuration/shared/tls/).                                                                                                                                                                                                                                         |
-| `with_clash_api`                   | :material-check:  | Build with Clash API support, see [Experimental](/zh/configuration/experimental#clash-api-fields).                                                                                                                                                                                                                                |
-| `with_v2ray_api`                   | :material-close:️ | Build with V2Ray API support, see [Experimental](/zh/configuration/experimental#v2ray-api-fields).                                                                                                                                                                                                                                |
+| `with_clash_api`                   | :material-check:  | Build with Clash API support, see [Clash API](/zh/configuration/experimental/clash-api/).                                                                                                                                                                                                                                         |
+| `with_v2ray_api`                   | :material-close:️ | Build with V2Ray API support, see [V2Ray API](/zh/configuration/experimental/v2ray-api/).                                                                                                                                                                                                                                         |
 | `with_gvisor`                      | :material-check:  | Build with gVisor support, see [Tun inbound](/zh/configuration/inbound/tun#stack) and [WireGuard outbound](/zh/configuration/outbound/wireguard#system_interface).                                                                                                                                                                   |
 | `with_embedded_tor` (CGO required) | :material-close:️ | Build with embedded Tor support, see [Tor outbound](/zh/configuration/outbound/tor/).                                                                                                                                                                                                                                             |
 | `with_tailscale`                   | :material-check:  | 构建 Tailscale 支持，参阅 [Tailscale 端点](/zh/configuration/endpoint/tailscale)。                                                                                                                                                                                                                                                         |
-| `with_ccm`                         | :material-check:  | 构建 Claude Code Multiplexer 服务支持。                                                                                                                                                                                                                                                                                              |
-| `with_ocm`                         | :material-check:  | 构建 OpenAI Codex Multiplexer 服务支持。                                                                                                                                                                                                                                                                                             |
 | `with_naive_outbound`              | :material-check:  | 构建 NaiveProxy 出站支持，参阅 [NaiveProxy 出站](/zh/configuration/outbound/naive/)。                                                                                                                                                                                                                                                         |
 | `with_cloudflared`                 | :material-check:  | 构建 Cloudflare Tunnel 入站支持，参阅 [Cloudflared 入站](/zh/configuration/inbound/cloudflared/)。                                                                                                                                                                                                                                              |
+| `http2legacy`                      | :material-check:  | 使用 `golang.org/x/net/http2` 的原有实现，在 Go 1.27 及以上版本中保持 HTTP/2 连接复用与重置行为。 |
 | `badlinkname`                      | :material-check:  | 启用 `go:linkname` 以访问标准库内部函数。                                                                                                                                                                                                                                                                                        |
 | `tfogo_checklinkname0`             | :material-check:  | 表示构建使用 `-checklinkname=0` 链接器标志，需要与 `badlinkname` 一起使用。                                                                                                                                                                                                                                                          |
 

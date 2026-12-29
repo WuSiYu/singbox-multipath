@@ -54,7 +54,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         uses: actions/cache/restore@v4
@@ -105,7 +105,7 @@ jobs:
 
           - { os: linux, arch: arm, goarm: "7" }
           - { os: linux, arch: arm, variant: glibc, naive: true, goarm: "7" }
-          - { os: linux, arch: arm, variant: musl, naive: true, goarm: "7", debian: armhf, rpm: armv7hl, pacman: armv7hl, alpine: armv7, openwrt: "arm_cortex-a5_vfpv4 arm_cortex-a7_neon-vfpv4 arm_cortex-a7_vfpv4 arm_cortex-a8_vfpv3 arm_cortex-a9_neon arm_cortex-a9_vfpv3-d16 arm_cortex-a15_neon-vfpv4" }
+          - { os: linux, arch: arm, variant: musl, naive: true, goarm: "7", debian: armhf, rpm: armv7hl, pacman: armv7h, alpine: armv7, openwrt: "arm_cortex-a5_vfpv4 arm_cortex-a7_neon-vfpv4 arm_cortex-a7_vfpv4 arm_cortex-a8_vfpv3 arm_cortex-a9_neon arm_cortex-a9_vfpv3-d16 arm_cortex-a15_neon-vfpv4" }
 
           - { os: linux, arch: mipsle, gomips: hardfloat, naive: true, variant: glibc }
           - { os: linux, arch: mipsle, gomips: softfloat, naive: true, variant: musl, debian: mipsel, rpm: mipsel, openwrt: "mipsel_24kc mipsel_74kc mipsel_mips32" }
@@ -145,7 +145,7 @@ jobs:
         if: ${{ ! matrix.legacy_win7 }}
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         uses: actions/cache/restore@v4
@@ -160,7 +160,7 @@ jobs:
         with:
           path: |
             ~/go/go_win7
-          key: go_win7_12610
+          key: go_win7_12612
       - name: Setup Go for Windows 7
         if: matrix.legacy_win7 && steps.cache-go-for-windows7.outputs.cache-hit != 'true'
         env:
@@ -195,6 +195,9 @@ jobs:
           rm -f ~/cronet-go/naiveproxy/src/build/linux/sysroot_scripts/keyring.gpg
           cd ~/cronet-go
           GPG_TTY=/dev/null ./naiveproxy/src/build/linux/sysroot_scripts/generate_keyring.sh
+      - name: Patch OpenWrt toolchain download
+        if: matrix.naive && matrix.variant == 'musl'
+        run: git -C ~/cronet-go/naiveproxy apply < .github/cronet_get_openwrt.patch
       - name: Download Chromium toolchain
         if: matrix.naive && matrix.variant != 'purego'
         run: |
@@ -355,6 +358,9 @@ jobs:
           PKG_VERSION="${{ needs.calculate_version.outputs.version }}"
           PKG_VERSION="${PKG_VERSION//-/\~}"
           echo "PKG_VERSION=${PKG_VERSION}" >> "${GITHUB_ENV}"
+      - name: Detect track
+        if: matrix.debian != '' || matrix.rpm != '' || matrix.pacman != ''
+        run: bash .github/detect_track.sh
       - name: Package DEB
         if: matrix.debian != ''
         run: |
@@ -363,6 +369,7 @@ jobs:
           sudo apt-get install -y debsigs
           cp .fpm_systemd .fpm
           fpm -t deb \
+            --name "$NAME" \
             -v "$PKG_VERSION" \
             -p "dist/sing-box_${{ needs.calculate_version.outputs.version }}_${{ matrix.os }}_${{ matrix.debian }}.deb" \
             --architecture ${{ matrix.debian }} \
@@ -380,6 +387,7 @@ jobs:
           echo '%_rpmformat 4' > "$HOME/.rpmmacros"
           cp .fpm_systemd .fpm
           fpm -t rpm \
+            --name "$NAME" \
             -v "$PKG_VERSION" \
             -p "dist/sing-box_${{ needs.calculate_version.outputs.version }}_${{ matrix.os }}_${{ matrix.rpm }}.rpm" \
             --architecture ${{ matrix.rpm }} \
@@ -400,8 +408,13 @@ jobs:
           sudo apt-get update || true
           sudo apt-get install -y libarchive-tools
           cp .fpm_pacman .fpm
+          if [[ "$PKG_VERSION" == *"~"* ]]; then
+            PKG_RELEASE="0.${PKG_VERSION#*"~"}"
+          fi
           fpm -t pacman \
-            -v "$PKG_VERSION" \
+            --name "$NAME" \
+            -v "${PKG_VERSION%%"~"*}" \
+            --iteration "${PKG_RELEASE:-1}" \
             -p "dist/sing-box_${{ needs.calculate_version.outputs.version }}_${{ matrix.os }}_${{ matrix.pacman }}.pkg.tar.zst" \
             --architecture ${{ matrix.pacman }} \
             dist/sing-box=/usr/bin/sing-box
@@ -490,7 +503,7 @@ jobs:
         if: ${{ ! matrix.legacy_osx }}
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         uses: actions/cache/restore@v4
@@ -505,7 +518,7 @@ jobs:
         with:
           path: |
             ~/go/go_osx
-          key: go_osx_12610
+          key: go_osx_12612
       - name: Setup Go for macOS 10.13
         if: matrix.legacy_osx && steps.cache-go-for-macos1013.outputs.cache-hit != 'true'
         env:
@@ -589,7 +602,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Patch Go for Windows ARM64
         if: matrix.arch == 'arm64'
@@ -696,7 +709,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
@@ -760,7 +773,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         uses: actions/cache/restore@v4
@@ -868,7 +881,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         uses: actions/cache/restore@v4
@@ -961,7 +974,6 @@ jobs:
       matrix:
         include:
           - { desktop_arch: x64, rust_target: x86_64-pc-windows-msvc }
-          - { desktop_arch: x86, rust_target: i686-pc-windows-msvc }
           - { desktop_arch: arm64, rust_target: aarch64-pc-windows-msvc }
     steps:
       - name: Checkout
@@ -981,7 +993,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Patch Go for Windows ARM64
         if: matrix.desktop_arch == 'arm64'
@@ -1007,7 +1019,7 @@ jobs:
           key: windows-share-${{ matrix.rust_target }}-${{ hashFiles('clients/desktop/native/windows-share/Cargo.lock') }}
           restore-keys: windows-share-${{ matrix.rust_target }}-
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: clients/desktop/package.json
       - name: Setup Node.js
@@ -1078,7 +1090,6 @@ jobs:
         include:
           - { desktop_arch: x64, go_arch: amd64, rust_target: x86_64-unknown-linux-gnu }
           - { desktop_arch: arm64, go_arch: arm64, rust_target: aarch64-unknown-linux-gnu }
-          - { desktop_arch: armv7l, go_arch: arm, go_arm: "7", rust_target: armv7-unknown-linux-gnueabihf }
     steps:
       - name: Checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5
@@ -1097,7 +1108,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         uses: actions/cache@v4
@@ -1123,7 +1134,7 @@ jobs:
           key: wayland-menu-${{ matrix.rust_target }}-${{ hashFiles('clients/desktop/native/wayland-menu/Cargo.lock') }}
           restore-keys: wayland-menu-${{ matrix.rust_target }}-
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6.1.1
         with:
           package_json_file: clients/desktop/package.json
       - name: Setup Node.js
@@ -1180,12 +1191,14 @@ jobs:
       - name: Install dependencies
         run: |-
           pnpm -C clients/desktop install
+      - name: Detect track
+        run: bash .github/detect_track.sh
       - name: Build
         run: |-
+          export SFL_PACKAGE_NAME="sfl${NAME#sing-box}"
           pnpm -C clients/desktop package:linux -- deb rpm pacman ${{ matrix.desktop_arch }}
         env:
           CGO_ENABLED: "0"
-          GOARM: ${{ matrix.go_arm }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       - name: Setup package signing
         run: |-
@@ -1271,7 +1284,7 @@ jobs:
         if: matrix.build
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Patch Go for iOS
         if: matrix.build && (matrix.platform == 'ios/arm64' || matrix.platform == 'tvos/arm64')
@@ -1288,8 +1301,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/go-build
-          key: libbox-go-build-${{ matrix.artifact }}-1.26.10-${{ hashFiles('go.sum') }}
-          restore-keys: libbox-go-build-${{ matrix.artifact }}-1.26.10-
+          key: libbox-go-build-${{ matrix.artifact }}-1.26.12-${{ hashFiles('go.sum') }}
+          restore-keys: libbox-go-build-${{ matrix.artifact }}-1.26.12-
       - name: Set tag
         if: matrix.build
         run: git tag v${{ needs.calculate_version.outputs.version }} -f
@@ -1358,7 +1371,7 @@ jobs:
         if: matrix.if
         uses: actions/setup-go@v5
         with:
-          go-version: 1.26.10
+          go-version: 1.26.12
           cache: false
       - name: Cache Go modules
         if: matrix.if
@@ -1562,12 +1575,14 @@ jobs:
         run: |-
           cd clients/apple
           xcodebuild archive \
+            -skipMacroValidation \
             -clonedSourcePackagesDirPath "$RUNNER_TEMP/SourcePackages" \
             -derivedDataPath "$RUNNER_TEMP/DerivedData" \
             -scheme "${{ matrix.scheme }}" \
             -configuration Release \
             -destination "${{ matrix.destination }}" \
-            -archivePath "${{ matrix.archive }}"
+            -archivePath "${{ matrix.archive }}" \
+            SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) TESTFLIGHT'
         env:
           DISABLE_SWIFTLINT: "1"
       - name: Upload to App Store Connect
@@ -1695,6 +1710,7 @@ jobs:
     if: "!failure() && github.event_name == 'workflow_dispatch' && (inputs.build == 'All' || inputs.build == 'Binary' || inputs.build == 'Android' || inputs.build == 'Windows' || inputs.build == 'Linux' || inputs.build == 'Apple-release' || inputs.build == 'macOS-standalone' || inputs.build == 'iOS-jailbreak')"
     runs-on: ubuntu-latest
     permissions:
+      actions: write
       contents: write
       id-token: write
       attestations: write
@@ -1756,6 +1772,7 @@ jobs:
         run: |-
           export PATH="$PATH:$HOME/go/bin"
           ghr --replace -p 5 "v${VERSION}" dist
+          gh workflow run update-packages.yml --ref "$GITHUB_REF_NAME"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   cache_gc:
