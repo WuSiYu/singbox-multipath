@@ -74,9 +74,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if options.SmallFlowMbps != nil {
 		smallMbps = *options.SmallFlowMbps
 	}
+	smallFEC := options.SmallFlowDatagrams
+	if options.SmallFlowFEC != nil {
+		smallFEC = *options.SmallFlowFEC
+	}
 	base := directionPolicy{
 		QueueFrames: options.QueueFrames, SmallBytesPS: uint64(smallMbps) * 1_000_000 / 8, BulkFallback: options.BulkFallback,
-		SmallDatagrams: options.SmallFlowDatagrams, SmallFEC: options.SmallFlowFEC,
+		SmallDatagrams: options.SmallFlowDatagrams, SmallFEC: smallFEC,
 		SendBufferBytes: options.SendBufferBytes.Value(), ReceiveWindowBytes: options.ReceiveWindowBytes.Value(),
 		PathStallTimeoutMin: time.Duration(options.PathStallTimeoutMin),
 	}

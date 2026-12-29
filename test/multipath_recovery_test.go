@@ -562,12 +562,13 @@ func TestMultipathRecoveryNewSessionAtFailure(t *testing.T) {
 // recovery UDP channel, without and with small_flow_fec, and arrive
 // byte-exact.
 func TestMultipathSmallFlowDatagrams(t *testing.T) {
-	t.Run("pure", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, false, "") })
-	t.Run("fec", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, true, "") })
-	t.Run("fec-psk", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, true, "v17-udp-challenge-psk") })
+	t.Run("pure", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, common.Ptr(false), "") })
+	t.Run("fec", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, nil, "") })
+	t.Run("fec-psk", func(t *testing.T) { testMultipathSmallFlowDatagrams(t, common.Ptr(true), "v17-udp-challenge-psk") })
 }
 
-func testMultipathSmallFlowDatagrams(t *testing.T, fec bool, psk string) {
+func testMultipathSmallFlowDatagrams(t *testing.T, fec *bool, psk string) {
+	wantFEC := fec == nil || *fec
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -638,7 +639,7 @@ func testMultipathSmallFlowDatagrams(t *testing.T, fec bool, psk string) {
 			for _, leg := range doc.Node.Legs {
 				tx, rx = tx+leg.Cumulative.TXBytes, rx+leg.Cumulative.RXBytes
 			}
-			if dg := doc.Node.Logical.Datagrams; dg != nil && dg.TXBytes > 0 && dg.RXBytes > 0 && (dg.ParityBytes > 0) == fec &&
+			if dg := doc.Node.Logical.Datagrams; dg != nil && dg.TXBytes > 0 && dg.RXBytes > 0 && (dg.ParityBytes > 0) == wantFEC &&
 				tx >= dg.TXBytes+dg.ParityBytes && rx >= dg.RXBytes+dg.ParityRXBytes {
 				return
 			}

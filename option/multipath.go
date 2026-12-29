@@ -73,11 +73,11 @@ type MultipathOutboundOptions struct {
 	// itself, so that a packet lost on a leg no longer holds back the data
 	// behind it. Legs without native UDP keep their copies.
 	SmallFlowDatagrams bool `json:"small_flow_datagrams,omitempty"`
-	// SmallFlowFEC (experimental, with SmallFlowDatagrams) sends those
-	// datagrams on the fastest leg only and adds Reed-Solomon parity on
-	// every leg, sized to its measured loss, so that most losses need no
-	// resend.
-	SmallFlowFEC bool  `json:"small_flow_fec,omitempty"`
+	// SmallFlowFEC (experimental, with SmallFlowDatagrams; enabled by default
+	// when SmallFlowDatagrams is true) sends those datagrams on the fastest
+	// leg only and adds Reed-Solomon parity on every leg, sized to its
+	// measured loss, so that most losses need no resend.
+	SmallFlowFEC *bool `json:"small_flow_fec,omitempty"`
 	TCPFastOpen  *bool `json:"tcp_fast_open,omitempty"`
 
 	FailoverTimeout     badoption.Duration       `json:"failover_timeout,omitempty"`

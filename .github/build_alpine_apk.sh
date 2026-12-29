@@ -31,7 +31,7 @@ PROJECT=$(cd "$(dirname "$0")/.."; pwd)
 #   1.13.0-rc.3    -> 1.13.0_rc3-r0
 #   1.13.0         -> 1.13.0-r0
 #   1.14.1-multipath-beta10 -> 1.14.1_beta10-r0
-APK_VERSION=$(echo "$VERSION" | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/; s/-multipath-([a-z]+)([0-9]+)$/_\1\2/')
+APK_VERSION=$(echo "$VERSION" | sed -E 's/-([a-z]+)\.([0-9]+)/_\1\2/; s/-multipath-([a-z]+)([0-9]+)$/_\1\2/; s/-multipath([0-9]+)(\.([0-9]+))?$/_p\1\3/')
 APK_VERSION="${APK_VERSION}-r0"
 # Any other version with no APK form is refused here instead of producing a
 # package apk cannot install.

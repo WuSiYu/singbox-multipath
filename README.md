@@ -4,385 +4,477 @@
 
 ## 中文
 
-singbox-multipath 基于 sing-box，在代理层把两到三条已有路径组合成一条可靠 TCP 字节流，让**单条 TCP 连接**也能利用多条路径的带宽，而不只是把不同连接分配给不同节点。应用和中间代理节点无需支持 MPTCP；客户端和聚合服务端需要运行本项目。
+`singbox-multipath` 是基于 `sing-box` 的**多路径四层（L4）中继网络实验项目**（扩展 `multipath` 出站与入站），在 2 至 3 条独立的底层传输通道之上构建统一的可靠 TCP 字节流与原生 UDP 报文中继。它完全运行在用户态传输层之上，客户端应用、操作系统内核以及中间四层转发节点均无需支持内核 MPTCP，只需在接入端与汇聚端运行本项目。
 
-### 机制概览
+### 核心机制与实际效果
 
-- **2–3 条平级的腿。** 每条腿是一个 child outbound，没有首选腿。每条腿的上行、下行分别设为 `all`（默认）、`small` 或 `backup`。
-- **小流量多发，大流量聚合。** 每条连接按方向判断：速率低于 `small_flow_mbps`（默认 24 Mbps）是小流量，每个字节在每条可用的 `all`/`small` 腿上各发一份，接收端取先到的一份，单条腿卡顿或断开时交互不卡；速率超过阈值、或承载它的腿成为瓶颈后变为大流量，只在 `all` 腿上聚合。调度按实际交付反馈选择预计最早送达的路径（ECF），不需要手工设置带宽比例。两端按统一字节序号重组数据，应用看到的仍是有序字节流。
-- **各腿对等承载控制。** 确认、窗口、FIN 和关闭可以走任一腿；任一腿断开后自动重连并重新挂入原会话，**单条腿丢失不会中断连接**。
-- **逐层兜底。** 没有可用的 `all` 腿时由 `small` 腿接手，再由 `backup` 腿接手；只要还有一条腿可用，数据就有路可走。`backup` 腿平时不承载数据，上下行都是 `backup` 的腿需要时才连接。
-- **故障接管始终开启。** 共享健康检查分别判断每条腿的 TCP 和 UDP。UDP 经服务端中继：小流量 UDP 在多条腿上各发一份，大流量 UDP 自动选 UDP 往返最短的腿。UDP 不做聚合，也不封装进 MP 的可靠字节流。
+- **单连接带宽叠加，跑满多路径总吞吐**
+  常规多线分流只能按连接哈希把不同会话分摊到不同链路上，单条 TCP 连接的吞吐仍受限于单条路径。Multipath 将单条连接的数据切分为带 64 位全局字节序号的数据帧，根据远端真实交付回执按 **最早完成优先（ECF）** 动态调度到所有承载全流量的路径上，配合 BLEST 队头阻塞防护、慢路径机会性重注入与收尾重注入，使单条 TCP 连接即可叠加多条物理链路或不同中继路径的带宽。
+- **小流量多路并发取最快，平滑单路抖动与尾延迟**
+  网页请求、SSH 终端、RPC 调用、语音与实时交互等速率低于 `small_flow_mbps`（默认 24 Mbps）的流量按每连接、每方向自动识别为小流量：同一字节在所有承载小流量的路径上并发发送，接收端取最先到达的一份立即交付并按序号去重。任意单条路径突发丢包、抖动或瞬时拥塞时，应用层延迟仍锁定在最快路径上；当吞吐超过阈值或路径持续排队成为瓶颈时，自动无缝切换为大流量聚合模式。
+- **对等控制与无感故障接管，单路断线不掉连接**
+  2–3 条腿地位完全平级，无主次之分；窗口确认（`WINDOW`）、`DATA_FIN`、状态帧与关闭控制可经任意就绪路径收发。后台共享探针每秒独立检测各路径的 TCP 与 UDP 连通性：单条路径中断时未确认数据立即由其余路径补发，故障路径在后台按指数退避自动重连并挂回原会话，应用侧 TCP 连接不断开、汇聚端不重新拨号目标服务；全部路径短暂切换期间（如客户端网络重拨），会话在租期内保持不断。
+- **按方向分层调度与计费链路按需兜底**
+  每条腿可按上传、下载独立设为 `all`（小流量并发多发 + 大流量聚合）、`small`（仅承载小流量低时延副本，不跑大流量传输）或 `backup`（正常时零业务流量，仅在更高层路径全部不可用时逐层接管；上下行均为 `backup` 的计费链路如 4G/5G 网卡仅在故障接管发生时按需建连）。
+- **原生 UDP 多路冗余、最低时延选路与端口保持**
+  UDP 保持原生不可靠数据报语义经汇聚端中继，不封装进可靠 TCP 流以避免队头阻塞，且路径切换时汇聚端面向目标的 UDP socket 与源端口保持不变：小流量 UDP（实时语音、控制信令、DNS）在多条路径并发冗余发送、先到先得；大流量 UDP（如 QUIC 数据流）自动选择并平滑跟踪当前 UDP 往返时延最短的路径。
+- **高丢包链路优化：小流量 UDP 数据报与自适应纠删码（实验）**
+  当各条底层路径同时出现重度随机丢包（如广域网高峰拥塞期双路 20%–35% 丢包）时，有序流上的重传会阻塞后续数据。开启 `small_flow_datagrams` 后，小流量 TCP 数据与确认改走各腿的原生 UDP 数据报通道（默认同步启用 `small_flow_fec` Reed-Solomon 前向纠删码）：数据分片走最快路径，各路径按实时测得的丢包率自适应配发校验片，绝大多数丢包在到达时直接还原，省去一整轮 RTT 的重传等待。
+- **自适应主机内存预算与公平共享**
+  每个 Multipath 实例维护一份主机级共享内存预算（默认自动按系统与 cgroup 可用内存折算），在发送历史、接收重排页与会话预留之间动态互借并按 max-min 公平分配：数十条空闲长连接仅占极小窗口，并发的大吞吐连接可自动扩展至完整带宽时延积，在嵌入式路由器与轻量云主机上均可稳定运行。
 
-上传和下载分别配置、分别判断。有序交付仍可能等待缺失字节；多条路径共享物理瓶颈时也无法获得带宽之和。本项目借鉴 MPTCP 的连接级机制，并不是内核 MPTCP，也不兼容其线协议。
+深入协议与算法细节见：[中文机制文档](docs/multipath.zh-CN.md) · [English mechanism guide](docs/multipath.md)。
 
-详细说明：[中文机制文档](docs/multipath.zh-CN.md) · [English mechanism guide](docs/multipath.md)。
+OpenWrt 设备可配合 [luci-app-homeproxy-multipath](https://github.com/WuSiYu/luci-app-homeproxy-multipath) 使用，通过图形界面编排多路径节点，并在三视图实时面板中查看各路径健康状态、吞吐分布、连接缓冲管道与数据报统计。
 
-OpenWrt 用户可配合 [luci-app-homeproxy-multipath](https://github.com/WuSiYu/luci-app-homeproxy-multipath)，在 LuCI 中配置 Multipath，并查看路径、连接和流量状态。该 LuCI 包依赖 OpenWrt 的 `sing-box` 软件包，但软件源中的 sing-box 不含 Multipath：请用本项目对应架构的二进制替换 `/usr/bin/sing-box`。
+---
 
-### 部署与配置示例
+### 快速部署示例
 
-每条腿的 child outbound 都必须能够到达同一个 Multipath 服务端。中间可以使用普通 sing-box 节点或其他兼容代理，无需修改中间节点；服务端再通过自己的路由访问目标。服务端端口须同时放行 TCP 和 UDP。
+每条腿（`legs[].outbound`）对应客户端的一个常规 `sing-box` 子出站（如基于 QUIC 的 Hysteria2 / TUIC、WireGuard 隧道、TLS 通道或绑定不同本地 WAN 接口的 `direct`），所有腿最终汇聚到同一个 `multipath` 入站。汇聚端监听端口须同时支持 TCP 与 UDP。
 
-**Multipath 不加密数据，未加保护的监听端口会被任何能访问它的人用来转发流量。** 请在两端配置相同的 `psk`（每个 TCP 握手和 UDP 路径挑战都经 HMAC-SHA256 认证并防重放），并在服务端用 `allowed_ips` 或防火墙限制来源；数据加密由 child 协议或私有链路负责。双端须使用协议 v17，它与 v16、beta10–12（v14）和多腿原型（v15）都不兼容；版本不一致时服务端会明确拒绝，日志提示两端同时升级。
+下面给出广域网多路径 L4 中继最常用的两种拓扑配置。
 
-以下是配置片段，需合并到现有 sing-box 配置。客户端仍需配置本地入站，并把需要聚合的流量路由到 `mp-out`。示例中两条腿分别绑定两个 WAN 接口，直连到服务端；请替换接口、地址和密钥。多条腿走同一出口时无法聚合多条线路。
+#### 拓扑一（推荐）：单汇聚端本机回环 —— 直连传输腿 + 转发主机 L3/L4 端口转发腿
 
-客户端：默认值即推荐值，通常只需填写必需字段。
+- **结构**：在汇聚服务器（示例 `203.0.113.20`）上同时运行外层加密传输监听（`:8443`）与 `multipath` 入站（仅监听本机回环 `127.0.0.1:39000`）。另有一台低延迟转发主机（示例 `198.51.100.10`），仅通过 `nftables` / `iptables` / `haproxy` 等将 `:8443` 的 TCP/UDP 四层报文原样转发至 `203.0.113.20:8443`（转发主机无需运行 `sing-box`，也不处理载荷解密）。
+- **特点**：两条路径全程由外层传输协议加密，统一在汇聚服务器本机解密后经 `127.0.0.1` 回环进入 Multipath，**Multipath 端口不暴露在公网上**，安全边界最简洁。
 
-```json
-{
-  "outbounds": [
-    { "type": "direct", "tag": "wan1-leg", "bind_interface": "wan" },
-    { "type": "direct", "tag": "wan2-leg", "bind_interface": "wan2" },
-    {
-      "type": "multipath",
-      "tag": "mp-out",
-      "legs": [
-        { "outbound": "wan1-leg" },
-        { "outbound": "wan2-leg" }
-      ],
-      "server": "203.0.113.10",
-      "server_port": 39000,
-      "psk": "change-me-to-a-long-random-string"
-    }
-  ]
-}
-```
-
-服务端：只设置监听、认证和本机资源参数，各腿模式等策略由客户端传入。
+**汇聚端配置（`203.0.113.20`）**：
 
 ```json
 {
   "inbounds": [
     {
+      "type": "hysteria2",
+      "tag": "quic-in",
+      "listen": "::",
+      "listen_port": 8443,
+      "users": [{ "password": "your-transport-password" }],
+      "tls": {
+        "enabled": true,
+        "server_name": "hub.example.com",
+        "certificate_path": "/etc/sing-box/fullchain.pem",
+        "key_path": "/etc/sing-box/privkey.pem"
+      }
+    },
+    {
       "type": "multipath",
       "tag": "mp-in",
-      "listen": "::",
+      "listen": "127.0.0.1",
       "listen_port": 39000,
-      "psk": "change-me-to-a-long-random-string",
-      "allowed_ips": ["198.51.100.0/24", "2001:db8::/32"]
+      "psk": "replace-with-a-long-random-psk"
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct-out" }
+  ]
+}
+```
+
+**接入端（客户端）配置**：
+
+```json
+{
+  "outbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "leg-direct",
+      "server": "203.0.113.20",
+      "server_port": 8443,
+      "up_mbps": 100,
+      "down_mbps": 500,
+      "password": "your-transport-password",
+      "tls": { "enabled": true, "server_name": "hub.example.com" }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "leg-l4-relay",
+      "server": "198.51.100.10",
+      "server_port": 8443,
+      "up_mbps": 100,
+      "down_mbps": 500,
+      "password": "your-transport-password",
+      "tls": { "enabled": true, "server_name": "hub.example.com" }
+    },
+    {
+      "type": "multipath",
+      "tag": "mp-out",
+      "legs": [
+        { "outbound": "leg-l4-relay" },
+        { "outbound": "leg-direct" }
+      ],
+      "server": "127.0.0.1",
+      "server_port": 39000,
+      "psk": "replace-with-a-long-random-psk"
     }
   ]
 }
 ```
 
-child 可以是任何支持 TCP 的 outbound，例如加密的 Shadowsocks、Hysteria2 或 WireGuard 接口；它们决定数据在公网上的加密方式。child 不支持 UDP、或 UDP 被封锁的腿仍承载 TCP，UDP 改走其他腿。
+> 若转发主机的带宽成本较高、只希望用它降低交互与小包延迟而将大流量传输留给直连路径，可将 `{ "outbound": "leg-l4-relay" }` 设为 `{ "outbound": "leg-l4-relay", "upload": "small", "download": "small" }`。若接入端本地同时具备多条上联宽带或移动备份网卡，在各子出站上分别添加 `"bind_interface": "wan1"` / `"wan2"` 即可同时叠加本地多上联带宽。
 
-每条腿的上行、下行可以分别设置模式。例如第二条腿的上行只承载小流量副本，第三条腿是按流量计费的 4G，只在其他腿都不可用时使用：
+---
+
+#### 拓扑二：跨节点公网汇聚 —— 直连传输腿 + 独立中继节点腿（Multipath 公网监听）
+
+- **结构**：两台远端主机各自运行独立的 `sing-box` 传输服务（两侧协议可不同，无需配置系统级端口转发）：例如中继节点 A（`198.51.100.10`）运行常规加密传输服务，汇聚节点 B（`203.0.113.20`）同时运行自身加密传输服务与公网监听的 `multipath` 入站（`:39000`，防火墙同时放行 TCP 与 UDP）。客户端第一条腿经中继节点 A 出站后通过公网直连 `203.0.113.20:39000`，第二条腿经汇聚节点 B 自身的传输服务连入 `203.0.113.20:39000`。
+- **安全要求**：Multipath 协议自身不对业务载荷加密（客户端至各节点段由对应腿的子传输协议加密，中继节点 A 至汇聚节点 B 之间在公网上传输 Multipath 分帧）。因此汇聚节点开启公网监听时**必须配置高强度 `psk`**（对所有 TCP 会话握手与 UDP 路径挑战做 HMAC-SHA256 签名与时间戳防重放校验），并**建议配置 `allowed_ips`** 仅放行汇聚节点本机与中继节点 A 的公网出口 IP。
+
+**汇聚节点 B 配置（`203.0.113.20`，中继节点 A 保持常规传输服务端无需改动）**：
 
 ```json
 {
-  "legs": [
-    { "outbound": "wan1-leg" },
-    { "outbound": "wan2-leg", "upload": "small" },
-    { "outbound": "lte-leg", "upload": "backup", "download": "backup" }
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "quic-on-hub",
+      "listen": "::",
+      "listen_port": 8443,
+      "users": [{ "password": "your-hub-password" }],
+      "tls": {
+        "enabled": true,
+        "server_name": "hub.example.com",
+        "certificate_path": "/etc/sing-box/fullchain.pem",
+        "key_path": "/etc/sing-box/privkey.pem"
+      }
+    },
+    {
+      "type": "multipath",
+      "tag": "mp-in",
+      "listen": "::",
+      "listen_port": 39000,
+      "psk": "replace-with-a-long-random-psk",
+      "allowed_ips": [
+        "127.0.0.1/32",
+        "::1/128",
+        "203.0.113.20/32",
+        "198.51.100.10/32"
+      ]
+    }
   ],
-  "small_flow_mbps": 24,
-  "bulk_fallback": false
+  "outbounds": [
+    { "type": "direct", "tag": "direct-out" }
+  ]
 }
 ```
 
-只聚合下载时，把除一条腿外其余腿的 `upload` 设为 `backup`（或 `small`，仍为上行小流量各发一份）。
+**接入端（客户端）配置**：
 
-客户端 `tcp_fast_open`（默认开启）把 hello 与首次 DATA 合并写入，节省一个往返；有小流量时，随后加入的腿也把 hello 与第一个副本一起发出。它不会替 child 开启 TCP Fast Open：若希望首批数据进入 TCP SYN，还要打开 TCP child 的 `tcp_fast_open` 和服务端监听的 TFO。
+```json
+{
+  "outbounds": [
+    {
+      "type": "tuic",
+      "tag": "leg-relay-node",
+      "server": "198.51.100.10",
+      "server_port": 9443,
+      "uuid": "00000000-0000-0000-0000-000000000001",
+      "password": "your-relay-password",
+      "congestion_control": "bbr",
+      "tls": { "enabled": true, "server_name": "relay.example.com" }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "leg-direct-hub",
+      "server": "203.0.113.20",
+      "server_port": 8443,
+      "up_mbps": 100,
+      "down_mbps": 500,
+      "password": "your-hub-password",
+      "tls": { "enabled": true, "server_name": "hub.example.com" }
+    },
+    {
+      "type": "multipath",
+      "tag": "mp-out",
+      "legs": [
+        { "outbound": "leg-relay-node" },
+        { "outbound": "leg-direct-hub" }
+      ],
+      "server": "203.0.113.20",
+      "server_port": 39000,
+      "psk": "replace-with-a-long-random-psk"
+    }
+  ]
+}
+```
 
-故障接管无需配置。`failover_timeout`（默认 5 秒）和 `failback_delay`（默认 30 秒）可在客户端调整。若启动满 `failover_timeout` 后仍没有任何腿能经服务端中继 UDP（例如服务端 UDP 端口不通），UDP 直接经 child 转发，此时 UDP 没有接管能力。
+---
 
-### 参数归属
+### 配置参考
 
-“客户端”指 Multipath outbound，“服务端”指 Multipath inbound；以下方向均从客户端视角命名。
+以下方向均从客户端视角命名（`upload` 为客户端→汇聚端，`download` 为汇聚端→客户端）。客户端在握手中同步方向策略与缓冲上限，由对应方向的发送端或接收端执行；`memory_limit` 与 `handshake_timeout` 由两端各自独立控制。默认值即为推荐值，常规部署无需调整高级上限。
 
-| 方向 | 发送端 | 接收端 |
+#### 客户端字段（`type: "multipath"` outbound）
+
+| 字段 | 说明与默认值 | 示例 |
 | --- | --- | --- |
-| 上行（upload） | 客户端 | 服务端 |
-| 下行（download） | 服务端 | 客户端 |
+| `legs` | **必填**。2–3 条平级路径，每项引用一个不同的、支持 TCP 的子出站；顺序仅在指标并列时决定先后。 | `[{"outbound": "a"}, {"outbound": "b"}]` |
+| `legs[].upload`、`legs[].download` | 该腿在对应方向的承载模式：`all`（默认，小流量多发 + 大流量聚合）、`small`（仅承载小流量副本；无可用 `all` 腿时接手大流量）、`backup`（仅在无可用 `all`/`small` 腿时兜底；双方向均为 `backup` 时按需建连）。每个方向至少需有一条 `all` 腿。 | `"all"`、`"small"`、`"backup"` |
+| `server`、`server_port` | **必填**。各条腿经由各自子出站共同连接的 Multipath 汇聚端地址与端口（拓扑一回环填 `"127.0.0.1"`，拓扑二跨节点汇聚填汇聚主机地址）。 | `"127.0.0.1"`、`39000` |
+| `psk` | 预共享密钥，须与汇聚端一致；启用后对所有 TCP 会话握手与 UDP 路径挑战进行 HMAC-SHA256 签名与防重放校验。 | `"long-random-secret"` |
+| `small_flow_mbps` | 小流量速率阈值（Mbps，按每条 TCP 连接/UDP 关联、每方向独立计量）。默认 `24`；设为 `0` 时所有流量从首字节起即为大流量。 | `24`、`0` |
+| `bulk_fallback` | 默认 `false`。设为 `true` 时，大流量连接连续 2 秒低于阈值一半且无未发送积压后重新回到小流量多发模式，适合混合交互与突发传输的长连接。 | `true`、`false` |
+| `small_flow_datagrams` | 实验选项，默认 `false`。开启后将小流量 TCP 数据（单连接上限 8 Mbps、突发 128 KiB，且近 1 秒速率低于 `small_flow_mbps / 4`）及确认帧改经支持原生 UDP 的子出站（如 Hysteria2、TUIC、WireGuard 等）以 UDP 数据报传输，规避高丢包链路上的流队头阻塞。 | `true`、`false` |
+| `small_flow_fec` | 实验选项，随 `small_flow_datagrams` 开启时**默认启用（`true`）**。数据分片走最快 UDP 腿，各腿按实测丢包率自适应加发 Reed-Solomon 校验片，到达即恢复丢包；仅在需关闭纠删码改用纯数据报重传时显式设为 `false`。 | `true`、`false` |
+| `tcp_fast_open` | Multipath 层 early write（默认 `true`）：将握手 hello 与首帧数据合并写入，节省一次往返；子出站与系统 TCP socket 的 TFO 需在子出站各自配置。 | `true`、`false` |
+| `failover_timeout` | 路径 TCP 或 UDP 健康探测无应答判定失效的时限，默认 `"5s"`（范围 `1s`–`5m`）。 | `"5s"` |
+| `failback_delay` | 反复故障路径恢复健康后重新投入使用前的最长稳定观察期（首次 3 秒，连续故障翻倍至该上限），默认 `"30s"`（范围 `1s`–`1h`）。 | `"30s"` |
+| `frame_size` | 双向最大 DATA 帧载荷，默认 `"32KB"`（范围 `1KB`–`1MB`）。 | `"32KB"` |
+| `memory_limit` | 本机 Multipath 实例共享内存预算；省略或 `0` 时取 `min(512 MiB, 可用内存 × 0.5)`（Linux 同时参考 cgroup 限额）。1 GiB 内存主机可设为 `"256MB"`。 | `"256MB"` |
+| `handshake_timeout` | 单腿握手超时，默认 `"10s"`（范围 `1s`–`60s`）。 | `"10s"` |
+| `queue_frames`、`send_buffer_bytes`、`receive_window_bytes`、`path_stall_timeout_min` | 高级自适应上限与无进展检测下限，默认自动按带宽时延积与公平内存份额调节，详见[机制文档](docs/multipath.zh-CN.md#8-字节流自适应窗口与共享内存预算)。 | |
+| `status_file` | 本地实时状态 JSON 输出路径（schema 6，每秒刷新，含远端下行遥测与数据报/确认统计）。 | `"/var/run/multipath.json"` |
 
-客户端在握手中提交两个方向的策略（各腿模式、`small_flow_mbps`、`bulk_fallback`、`small_flow_datagrams`、`small_flow_fec` 和缓冲上限）以及共同的 `frame_size`，服务端校验并确认，不会用自己的默认值替换。各腿的 `upload` 模式由客户端执行，`download` 模式由服务端执行。所有腿及重连必须保持同一策略；配置非法或服务端会话资源不足时拒绝连接，并返回原因。各主机的 `memory_limit` 独立生效，不被对端覆盖。缓冲上限在拥有该缓冲的主机上解析，例如上行的 `receive_window_bytes` 由服务端执行、下行的由客户端执行。这些参数不调整 child 的 TCP/QUIC 缓冲、拥塞控制或 UDP 转发。
+#### 汇聚服务端字段（`type: "multipath"` inbound）
 
-### 客户端字段
-
-| 字段 | 作用范围与默认语义 | 可接受格式实例 |
+| 字段 | 说明与默认值 | 示例 |
 | --- | --- | --- |
-| `legs` | 2–3 条腿，各引用一个不同的、支持 TCP 的 child outbound。腿之间平级，顺序只在并列时决定先后。 | `[{"outbound": "a"}, {"outbound": "b"}]` |
-| `legs[].upload`、`legs[].download` | 该腿在这个方向承载什么：`all`（默认）、`small` 或 `backup`，见下表。每个方向至少一条腿为 `all`。 | `"all"`、`"small"`、`"backup"` |
-| `server`、`server_port` | 所有 child 都要访问的聚合服务端，必填。 | `"203.0.113.10"`、`39000` |
-| `psk` | 预共享密钥，须与服务端一致；为空时不认证。 | `"a-long-random-string"` |
-| `small_flow_mbps` | 小流量速率阈值，按每条连接（和 UDP 关联）、每个方向判断。省略为 24；0 表示所有流从第一个字节起都是大流量。低于它四分之一的流不会因腿上往返时延升高而变成大流量；腿比流还慢、积压持续时仍会变成大流量。 | `24`、`0` |
-| `bulk_fallback` | 默认 false：成为大流量后对该连接不再改变。true 时，大流量连续 2 秒低于阈值的一半且没有积压，就重新变为小流量。 | `true`、`false` |
-| `small_flow_datagrams` | 实验，默认 false。true 时小流量的 TCP 数据（每条连接限 8 Mbit/s、突发 128 KiB；最近一秒速率达到 `small_flow_mbps` 四分之一的连接不用）和所有连接的反馈改以 UDP 数据报在每条腿上各发一份，不再走腿上的流，丢失由 multipath 自己重传；适合腿会丢包的线路。需要 child 原生转发 UDP，见[机制文档](docs/multipath.zh-CN.md#实验小流量数据报)。 | `true`、`false` |
-| `small_flow_fec` | 实验，默认 false，需要 `small_flow_datagrams`。true 时这些数据报的数据只在最快的腿上发，每条腿再按测得的丢包率加发 Reed-Solomon 校验片，多数丢失当场还原；无丢包时开销约多一份，丢包越多越大。 | `true`、`false` |
-| `tcp_fast_open` | MP 层 early write：hello 与首次 DATA 合并，默认 true；有小流量时加入的腿也随第一个副本发出 hello。child 和服务端 socket 的 TFO 另行配置。 | `true`、`false` |
-| `frame_size` | 双向共用的最大 DATA 载荷，不含帧头。默认 32 KiB，非零范围 1 KiB–1 MiB；可以发送短帧。 | `32768`、`"64KB"` |
-| `queue_frames`、`send_buffer_bytes`、`receive_window_bytes`、`path_stall_timeout_min` | 缓冲上限与停滞检测，两个方向共用，见下文。 | |
-| `status_file` | 本地 JSON 状态文件（schema 6），默认关闭；每秒更新，包含服务端下行遥测。 | `"/var/run/multipath.json"` |
-| `memory_limit`、`handshake_timeout` | 本机资源参数，见下文。 | |
-| `failover_timeout` | 判定一条腿的 TCP 或 UDP 失效的时限；默认 5 秒，范围 1 秒–5 分钟。 | `"5s"` |
-| `failback_delay` | 反复故障的腿重新使用前所需的最长稳定期：首次 3 秒，反复故障翻倍，至多该值。默认 30 秒，范围 1 秒–1 小时。 | `"30s"`、`"1m"` |
+| `listen`、`listen_port` | 标准 `sing-box` 监听地址与端口；同机回环填 `"127.0.0.1"`，跨节点公网监听填 `"::"` 并同时放行 TCP 与 UDP。 | `"127.0.0.1"`、`39000` |
+| `psk` | 与客户端一致的预共享密钥；拒绝未签名、签名不匹配、时钟偏差超过 ±2 分钟或重放的 TCP 握手与 UDP 挑战。建议两端启用 `ntp` 或系统时间同步。 | `"long-random-secret"` |
+| `allowed_ips` | 允许接入的来源 IP 或网段白名单；不匹配的 TCP 连接与 UDP 报文在解析协议前直接丢弃。公网监听时建议配置。 | `["127.0.0.1/32", "198.51.100.10/32"]` |
+| `memory_limit` | 服务端本机共享内存预算，规则与客户端相同，不受客户端覆盖。 | `"512MB"` |
+| `handshake_timeout` | 服务端单腿握手超时，默认 `"10s"`（范围 `1s`–`60s`）。 | `"10s"` |
+| `tcp_fast_open` | 服务端监听 socket 的 TCP Fast Open 开关。 | `true`、`false` |
 
-### 腿模式
+> **容量与版本说明**：容量字符串使用整数加二进制单位（`"32KB"`、`"256MB"`，不区分大小写，不使用 `KiB`/`MiB` 或小数）；速率 `Mbps` 为 `1,000,000 bit/s`。客户端与服务端须同时运行 `multipath2` 系列构建（线协议 v17）：同一系列内的上游跟进版本（`1.14.x-multipath2`）与功能修订版本（`1.14.12-multipath2.x`）双端完全互通。原生 `sing-box` 其余功能请参考[上游文档](https://sing-box.sagernet.org/)。
 
-| 模式 | 小流量 | 大流量 |
-| --- | --- | --- |
-| `all`（默认） | 每个字节各发一份 | 参与聚合 |
-| `small` | 每个字节各发一份 | 仅在没有可用 `all` 腿时承载 |
-| `backup` | 仅在没有可用的 `all`/`small` 腿时承载 | 仅在没有其他可用腿时承载 |
-
-**小流量与大流量**按每条连接、每个方向独立判断。新连接从小流量开始；发送速率超过 `small_flow_mbps`（令牌桶，允许 256 KiB 突发），或承载它的腿已成为瓶颈（未发送数据持续积压且交付速率不再增长，或这些腿的往返时延持续远高于最小值），就变为大流量。小流量的副本会增加流量；`backup` 腿平时不接收数据副本、反馈副本和 RTT 探测。详见[小流量与大流量](docs/multipath.zh-CN.md#小流量与大流量)。
-
-### 缓冲与停滞字段
-
-这些字段**只在客户端配置**，两个方向共用，在对应方向的发送端或接收端执行。上限按每个逻辑连接、每个方向计算。**默认值即推荐值**，下列上限字段通常保持省略。
-
-| 字段 | 作用位置与默认语义 | 可接受格式实例 |
-| --- | --- | --- |
-| `queue_frames` | 本地未发送数据的**上限**（以 `frame_size` 计），默认 256（帧大于 256 KiB 时取 64 MiB 能容纳的帧数）。实际值约为路径交付速率 × 10 ms，至少 1 MiB。范围 8–4096，乘积不超过 64 MiB。 | `256` |
-| `send_buffer_bytes` | 连接发送历史（所有腿共用、含未发送数据）的**上限**；省略时为 512 MiB。实际值约为两倍带宽时延积，并受本机按需求公平分配（max-min）的份额约束。 | `0`、`"64MB"` |
-| `receive_window_bytes` | 接收窗口的**上限**；省略时为 512 MiB。实际值为本会话在接收端按需求公平分配（max-min）的份额。 | `0`、`"128MB"` |
-| `path_stall_timeout_min` | 无进展检测的下限；省略时自适应，非零范围 100 ms–5 分钟。不是固定重传间隔。 | `"500ms"` |
-
-### 本机资源与服务端字段
-
-| 字段 | 作用范围与默认语义 | 可接受格式实例 |
-| --- | --- | --- |
-| `memory_limit` | 本机每个 MP inbound/outbound 的共享预算；不协商、不被对端覆盖。省略/0 为 `min(512 MiB, 可用内存 × 0.5)`，Linux 同时考虑 cgroup 剩余额度。不是 RSS 或 child 缓冲上限。 | `0`、`"256MB"` |
-| `handshake_timeout` | 各主机独立的腿握手时限；默认 10 秒，范围 1–60 秒。 | `"10s"` |
-| `listen`、`listen_port` | 仅服务端，标准 sing-box TCP/UDP 监听字段；TCP 和 UDP 都须可达。 | `"::"`、`39000` |
-| 服务端 `psk` | 与客户端一致的预共享密钥；设置后拒绝未认证或签名错误的 TCP hello 与 UDP 路径挑战。 | `"a-long-random-string"` |
-| 服务端 `allowed_ips` | 只接受这些来源前缀（或单个地址）的 child 连接和 UDP 中继报文；为空时不限制。 | `["198.51.100.0/24"]` |
-| 服务端 `tcp_fast_open` | 服务端 TCP socket 选项。 | `true`、`false` |
-
-服务端既没有 `psk`、`allowed_ips`，又监听在非私有地址时，启动日志会警告。
-
-容量字符串使用整数和二进制单位：`"2MB"`、`"2 MB"` 都是 2,097,152 字节；支持不区分大小写的 `B`、`K/KB`、`M/MB` 至 `E/EB`，**不接受 `KiB/MiB` 或小数**。速率单位 Mbps 是每秒 1,000,000 bit。1 GiB 主机可从 `"memory_limit": "256MB"` 起步。内存分区和自动 Go 软限制见[内存机制](docs/multipath.zh-CN.md#内存与反压)。
-
-### 升级到 v17
-
-- **不兼容，两端须同时升级**：协议 v17（含 `SMU8` UDP 挑战认证）与 v16、beta10–12（v14）和多腿原型（v15）都不兼容，也不回退到旧版本。版本不一致时连接失败，日志提示两端同时升级，状态文件的 `server_protocol` 为 -1。状态文件仍为 schema 6。
-- **旧字段报错**：客户端的 `outbounds`、`preferred`、`udp_outbound`、`saving_outbounds`、`udp_redundancy_mbps`、`failover_enabled`、`upload`、`download` 会直接报错，并说明替代写法。
-- **行为变化**：故障接管始终开启，服务端端口须同时放行 TCP 和 UDP；`frame_size` 默认 64 KiB → 32 KiB；`small_flow_mbps` 默认 24，即新连接先在每条 `all`/`small` 腿上各发一份，不需要时可设为 0。
-- **服务端配置不变**。
-
-| 旧写法 | v16 写法 |
-| --- | --- |
-| `outbounds` + `preferred`（原首选腿、第二条腿、附加腿） | `legs`，每个 outbound 一项；腿之间平级，顺序只在并列时决定先后，可按原顺序排列 |
-| `saving_outbounds` | 该腿上下行都设为 `backup`；若原先希望它也接收冗余副本（`redundancy_includes_saving`），则设为 `small` |
-| 某方向的 `leg0_traffic_saving: true` | 原首选腿在该方向设为 `small` |
-| 某方向的 `aggregation_enabled: false` | 其他腿在该方向设为 `backup` |
-| `redundancy_mbps`、`udp_redundancy_mbps` | 顶层 `small_flow_mbps`，TCP、UDP 和两个方向共用一个值（原值不同时可取较大值） |
-| `udp_outbound` | 删除；大流量 UDP 自动选腿 |
-| `failover_enabled` | 删除；故障接管始终开启 |
-| `activation_*` | 删除；何时聚合由 `small_flow_mbps` 和自动瓶颈判断决定 |
-| 方向内的 `queue_frames`、`send_buffer_bytes`、`receive_window_bytes`、`path_stall_timeout_min` | 移到顶层，两个方向共用 |
-
-从 beta9 或更早版本升级时还要注意：`queue_frames`、`send_buffer_bytes` 和 `receive_window_bytes` 已是上限而非容量，实际值自动跟随路径与内存，旧配置里只为“调大缓冲”写的数值可以删除。
-
-### 旧配置迁移
-
-服务端仍识别更早的平铺字段 `aggregation_enabled`、全部 `activation_*`、`queue_frames`、`chunk_size`、`max_reorder_frames`、`max_reorder_bytes`、`leg1_replay_bytes`、`leg1_replay_timeout` 和 `bandwidth_mbps`，**只告警并忽略**，应当删除：服务端不配置任何方向策略。客户端不再识别这些字段，按未知字段报错。更早的字段对应如下：
-
-| 旧字段 | 当前写法 |
-| --- | --- |
-| `chunk_size` | 客户端顶层 `frame_size` |
-| `leg1_replay_bytes` | 客户端顶层 `send_buffer_bytes`，所有腿共用 |
-| `max_reorder_bytes` | 客户端顶层 `receive_window_bytes`，由各方向接收端执行 |
-| `leg1_replay_timeout` | 客户端顶层 `path_stall_timeout_min`，可作用于任一腿 |
-| `bandwidth_mbps` | 删除；调度自动测量，没有带宽比例或限速替代项 |
-| `max_reorder_frames` | 删除；不提供 `receive_window_frames` |
-
-未知字段或非法字段值仍会报错；服务端的 `failover_enabled` 也应删除。原生 sing-box 功能见[上游文档](https://sing-box.sagernet.org/)。
+---
 
 ## English
 
-singbox-multipath extends sing-box with application-layer aggregation over two or three existing paths, allowing **a single TCP connection** to use their combined capacity instead of merely distributing separate connections between nodes. Applications and intermediate proxies do not need MPTCP support; the client and aggregation server run this project.
+`singbox-multipath` is an experimental **multipath Layer-4 relay and transport** extension built on `sing-box` (`multipath` outbound and inbound), combining two or three independent underlying transport channels into one unified reliable TCP byte stream and native UDP datagram relay. Running entirely in user space above standard transport tunnels, it requires no kernel MPTCP support on client hosts, target services, or intermediate L4 forwarders—only the client edge and the aggregation server run this build.
 
-### Overview
+### Key Mechanisms and Practical Effects
 
-- **Two or three equal legs:** each leg is a child outbound, and none is preferred. Each leg's upload and download are set separately to `all` (default), `small` or `backup`.
-- **Copies for small flows, aggregation for bulk flows:** each connection is judged per direction. Below `small_flow_mbps` (24 Mbps by default) it is a small flow: every byte goes on every usable `all`/`small` leg and the receiver keeps the first copy, so a stalled or lost leg does not hold up interactive traffic. Above that rate, or once the legs carrying it are the bottleneck, it becomes a bulk flow, aggregated over the `all` legs only. Scheduling sends each segment on the path expected to deliver it first (ECF), based on measured end-to-end delivery rather than configured weights; both endpoints reconstruct one ordered byte stream.
-- **All legs carry control:** acknowledgements, windows, FIN and close travel on any leg, and a lost leg is redialed and rejoins its session, so **losing one leg does not break the connection**.
-- **Tiered fallback:** with no usable `all` leg, `small` legs take over, then `backup` legs; data always have a path while any leg is usable. `backup` legs carry nothing while the others work, and legs that are backups in both directions connect only when needed.
-- **Failover is always on:** shared health checks judge each leg's TCP and UDP separately. UDP goes through a server relay: small UDP flows are duplicated on several legs, and bulk UDP uses the leg with the shortest UDP round trip, chosen automatically. UDP is not aggregated or carried inside the reliable stream.
+- **Single-Connection Bandwidth Aggregation**
+  Flow-hashing load balancers only spread separate connections across links, capping any single TCP transfer at one path's capacity. Multipath segments each TCP stream into frames mapped onto a unified 64-bit connection byte sequence and schedules them across all `all`-mode legs using **Earliest Completion First (ECF)** driven by end-to-end delivery receipts, paired with BLEST head-of-line protection, opportunistic reinjection with slow-path penalty, and tail reinjection so a single TCP connection utilizes the combined throughput of multiple uplinks or relay paths.
+- **Low-Latency Small-Flow Replication**
+  Web requests, SSH terminals, RPCs, voice, and interactive sessions sending below `small_flow_mbps` (24 Mbps by default, tracked per connection and direction) are treated as small flows: every byte is sent concurrently across all usable `all`/`small` legs, and the receiver delivers whichever copy arrives first while discarding duplicates by sequence number. Transient packet loss, jitter spikes, or single-path congestion become invisible to interactive sessions; once throughput exceeds the threshold or the carrying legs become a sustained bottleneck, the flow transitions smoothly to bulk aggregation.
+- **Peer-to-Peer Control and Seamless Failover**
+  All 2–3 legs are equal peers with no primary/secondary hierarchy: acknowledgements (`WINDOW`), `DATA_FIN`, status frames, and close controls travel over any ready leg. Shared background probes monitor TCP and UDP health independently every second. When a leg drops, unacknowledged bytes are immediately repaired on surviving legs while the failed leg redials with exponential backoff and rejoins its existing session—preserving the server's target-facing TCP socket without resetting the connection, and retaining sessions across brief total network switches.
+- **Directional Leg Modes and Metered On-Demand Fallback**
+  Each leg configures `upload` and `download` independently as `all` (replicates small flows and aggregates bulk flows), `small` (replicates small flows only, taking over bulk traffic only if all `all` legs fail), or `backup` (carries zero traffic under normal conditions and steps in tier-by-tier during outages; legs set to `backup` in both directions dial on demand only when needed, ideal for metered LTE/5G links).
+- **Native UDP Redundancy, Lowest-RTT Selection, and Socket Preservation**
+  UDP packets are relayed natively without being encapsulated inside TCP streams, avoiding head-of-line blocking while preserving the aggregation server's target-facing UDP socket and source port across leg switches. Small UDP associations are duplicated across usable legs for first-arrival delivery; bulk UDP associations (such as QUIC streams) automatically select and track the leg with the lowest measured UDP round-trip time.
+- **Lossy-Link Mode: Small-Flow UDP Datagrams with Adaptive FEC (Experimental)**
+  On paths suffering heavy concurrent random loss (e.g., 20%–35%+ loss across all WAN paths during peak congestion), ordered stream retransmissions stall subsequent bytes. Enabling `small_flow_datagrams` moves small-flow TCP data and acknowledgements onto each leg's native UDP channel—with **`small_flow_fec` enabled by default**—sending data shards on the fastest leg and adaptive Reed-Solomon parity shards sized to each leg's measured loss rate so lost packets are reconstructed on arrival without waiting an extra RTT.
+- **Bounded Host-Local Memory Budget with Max-Min Fairness**
+  Each Multipath inbound or outbound manages a single host-local memory budget (sized automatically from available system/cgroup memory when unset), dynamically sharing capacity across transmit history, receive reorder pages, and pooled buffers under max-min fairness so dozens of idle connections consume minimal windows while active transfers scale smoothly to full bandwidth-delay product on routers and lightweight cloud VMs alike.
 
-Upload and download are configured and judged independently. Ordered delivery can still wait for missing bytes, and paths sharing a physical bottleneck cannot add up their capacity. This is inspired by MPTCP's connection-level mechanisms, not kernel MPTCP or its wire protocol.
+Full architectural and algorithmic details: [English mechanism guide](docs/multipath.md) · [中文机制文档](docs/multipath.zh-CN.md).
 
-Details: [English mechanism guide](docs/multipath.md) · [中文机制文档](docs/multipath.zh-CN.md).
+On OpenWrt routers, [luci-app-homeproxy-multipath](https://github.com/WuSiYu/luci-app-homeproxy-multipath) provides graphical node configuration and a live three-view status dashboard for paths, connection pipelines, and datagram telemetry.
 
-On OpenWrt, [luci-app-homeproxy-multipath](https://github.com/WuSiYu/luci-app-homeproxy-multipath) provides LuCI configuration and a dashboard for Multipath paths, connections and traffic. The LuCI package depends on the OpenWrt `sing-box` package, whose build has no Multipath: replace `/usr/bin/sing-box` with this project's binary for your architecture.
+---
 
-### Deployment and examples
+### Quick-Start Deployment Topologies
 
-Every leg's child outbound must reach the same Multipath server, which uses its own routing to reach application destinations. Intermediate nodes may be ordinary, unmodified proxy nodes. The server port must accept both TCP and UDP.
+Each leg (`legs[].outbound`) references any TCP-capable `sing-box` child outbound (QUIC-based Hysteria2 / TUIC, WireGuard, TLS tunnels, or interface-bound `direct`) reaching the same `multipath` inbound. Both TCP and UDP must be reachable on the Multipath server port.
 
-**Multipath does not encrypt data, and an unprotected listener lets anyone who can reach it relay traffic.** Configure the same `psk` on both endpoints (every TCP handshake and UDP path challenge is then authenticated with HMAC-SHA256 and replay-checked) and restrict sources on the server with `allowed_ips` or a firewall; encryption is the job of the child protocols or private links. Both endpoints must run protocol v17, which is not compatible with v16, beta10–12 (v14) or the multi-leg prototype (v15); a version mismatch is rejected explicitly and the log asks to upgrade both endpoints.
+#### Topology 1 (Recommended): Single-Hub Loopback — Direct Transport Leg + Relay Host L3/L4 Port-Forwarded Leg
 
-These are configuration fragments to merge into an existing sing-box configuration. Add a client inbound and route the desired traffic to `mp-out`. The example binds the two legs to two WAN interfaces and connects them directly to the server; replace interfaces, addresses and the key. Legs leaving through the same uplink cannot aggregate several lines.
+- **Layout**: Run both an encrypted transport listener (`:8443`) and a loopback-only `multipath` inbound (`127.0.0.1:39000`) on the aggregation server (`203.0.113.20`). On a second relay host with a lower-latency route (`198.51.100.10`), configure pure L3/L4 TCP+UDP port forwarding (`nftables`, `iptables`, or `haproxy`) from `:8443` to `203.0.113.20:8443`—no `sing-box` process or decryption needed on the relay host.
+- **Benefits**: Every leg is encrypted end-to-end by the outer transport protocol and terminates on the aggregation server, entering Multipath strictly over `127.0.0.1`. **The Multipath listener is never exposed to the public network**, keeping the security boundary minimal.
 
-Client: the defaults are the recommended values, so usually only the required fields are needed.
-
-```json
-{
-  "outbounds": [
-    { "type": "direct", "tag": "wan1-leg", "bind_interface": "wan" },
-    { "type": "direct", "tag": "wan2-leg", "bind_interface": "wan2" },
-    {
-      "type": "multipath",
-      "tag": "mp-out",
-      "legs": [
-        { "outbound": "wan1-leg" },
-        { "outbound": "wan2-leg" }
-      ],
-      "server": "203.0.113.10",
-      "server_port": 39000,
-      "psk": "change-me-to-a-long-random-string"
-    }
-  ]
-}
-```
-
-Server: configure only the listener, authentication and host-local resources; leg modes and the other policies arrive from the client.
+**Aggregation Server (`203.0.113.20`)**:
 
 ```json
 {
   "inbounds": [
     {
+      "type": "hysteria2",
+      "tag": "quic-in",
+      "listen": "::",
+      "listen_port": 8443,
+      "users": [{ "password": "your-transport-password" }],
+      "tls": {
+        "enabled": true,
+        "server_name": "hub.example.com",
+        "certificate_path": "/etc/sing-box/fullchain.pem",
+        "key_path": "/etc/sing-box/privkey.pem"
+      }
+    },
+    {
       "type": "multipath",
       "tag": "mp-in",
-      "listen": "::",
+      "listen": "127.0.0.1",
       "listen_port": 39000,
-      "psk": "change-me-to-a-long-random-string",
-      "allowed_ips": ["198.51.100.0/24", "2001:db8::/32"]
+      "psk": "replace-with-a-long-random-psk"
+    }
+  ],
+  "outbounds": [
+    { "type": "direct", "tag": "direct-out" }
+  ]
+}
+```
+
+**Client**:
+
+```json
+{
+  "outbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "leg-direct",
+      "server": "203.0.113.20",
+      "server_port": 8443,
+      "up_mbps": 100,
+      "down_mbps": 500,
+      "password": "your-transport-password",
+      "tls": { "enabled": true, "server_name": "hub.example.com" }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "leg-l4-relay",
+      "server": "198.51.100.10",
+      "server_port": 8443,
+      "up_mbps": 100,
+      "down_mbps": 500,
+      "password": "your-transport-password",
+      "tls": { "enabled": true, "server_name": "hub.example.com" }
+    },
+    {
+      "type": "multipath",
+      "tag": "mp-out",
+      "legs": [
+        { "outbound": "leg-l4-relay" },
+        { "outbound": "leg-direct" }
+      ],
+      "server": "127.0.0.1",
+      "server_port": 39000,
+      "psk": "replace-with-a-long-random-psk"
     }
   ]
 }
 ```
 
-A child can be any TCP-capable outbound, such as encrypted Shadowsocks, Hysteria2 or a WireGuard interface; children decide how data are protected on the public network. A leg whose child has no UDP, or whose UDP is blocked, still carries TCP while UDP uses the other legs.
+> If traffic on the relay host is metered and you want it to accelerate interactive traffic while leaving bulk transfers to the direct leg, set `{ "outbound": "leg-l4-relay", "upload": "small", "download": "small" }`. On multi-WAN clients, add `"bind_interface"` on each child outbound to aggregate local uplinks simultaneously.
 
-Each leg's upload and download modes can differ. For example, the second leg's upload carries only copies of small flows, and a metered LTE third leg is used only when no other leg works:
+---
+
+#### Topology 2: Cross-Node Public Relay — Direct Hub Leg + Independent Relay Node Leg (Public Multipath Listener)
+
+- **Layout**: Use two independent remote servers running their own encrypted `sing-box` transports without OS-level port forwarding—for example, Relay Node A (`198.51.100.10`) running a standard TUIC listener, and Aggregation Hub B (`203.0.113.20`) running its own Hysteria2 listener alongside a public `multipath` listener (`::` port `39000`, TCP and UDP open). Leg 1 exits Relay Node A and connects directly over the public network to `203.0.113.20:39000`, while Leg 2 reaches `203.0.113.20:39000` through Hub B's transport.
+- **Security Requirements**: Because Multipath itself does not encrypt payload bytes, the Node A → Hub B hop traverses the public network as unencrypted Multipath frames (while client-to-node hops remain encrypted by each leg's transport). **Always configure a strong `psk` on both ends** (authenticating every TCP session handshake and UDP path challenge via HMAC-SHA256 with replay protection) and **restrict `allowed_ips` on Hub B** to localhost plus Node A's outbound IP addresses.
+
+**Aggregation Hub B (`203.0.113.20`; Relay Node A runs an unmodified standard transport server)**:
 
 ```json
 {
-  "legs": [
-    { "outbound": "wan1-leg" },
-    { "outbound": "wan2-leg", "upload": "small" },
-    { "outbound": "lte-leg", "upload": "backup", "download": "backup" }
+  "inbounds": [
+    {
+      "type": "hysteria2",
+      "tag": "quic-on-hub",
+      "listen": "::",
+      "listen_port": 8443,
+      "users": [{ "password": "your-hub-password" }],
+      "tls": {
+        "enabled": true,
+        "server_name": "hub.example.com",
+        "certificate_path": "/etc/sing-box/fullchain.pem",
+        "key_path": "/etc/sing-box/privkey.pem"
+      }
+    },
+    {
+      "type": "multipath",
+      "tag": "mp-in",
+      "listen": "::",
+      "listen_port": 39000,
+      "psk": "replace-with-a-long-random-psk",
+      "allowed_ips": [
+        "127.0.0.1/32",
+        "::1/128",
+        "203.0.113.20/32",
+        "198.51.100.10/32"
+      ]
+    }
   ],
-  "small_flow_mbps": 24,
-  "bulk_fallback": false
+  "outbounds": [
+    { "type": "direct", "tag": "direct-out" }
+  ]
 }
 ```
 
-To aggregate downloads only, set `upload` to `backup` on every leg but one (or to `small`, which still copies small upload flows).
+**Client**:
 
-The client's `tcp_fast_open` (on by default) writes the hello together with the first DATA and saves a round trip; with small flows, legs joining later also send their hello with their first copy. It does not enable TCP Fast Open inside a child: for payload in a TCP SYN, also enable the TCP child's `tcp_fast_open` and the server listener's TFO.
+```json
+{
+  "outbounds": [
+    {
+      "type": "tuic",
+      "tag": "leg-relay-node",
+      "server": "198.51.100.10",
+      "server_port": 9443,
+      "uuid": "00000000-0000-0000-0000-000000000001",
+      "password": "your-relay-password",
+      "congestion_control": "bbr",
+      "tls": { "enabled": true, "server_name": "relay.example.com" }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "leg-direct-hub",
+      "server": "203.0.113.20",
+      "server_port": 8443,
+      "up_mbps": 100,
+      "down_mbps": 500,
+      "password": "your-hub-password",
+      "tls": { "enabled": true, "server_name": "hub.example.com" }
+    },
+    {
+      "type": "multipath",
+      "tag": "mp-out",
+      "legs": [
+        { "outbound": "leg-relay-node" },
+        { "outbound": "leg-direct-hub" }
+      ],
+      "server": "203.0.113.20",
+      "server_port": 39000,
+      "psk": "replace-with-a-long-random-psk"
+    }
+  ]
+}
+```
 
-Failover needs no configuration; `failover_timeout` (default 5 s) and `failback_delay` (default 30 s) can be tuned on the client. If no leg has relayed UDP through the server once `failover_timeout` has passed since startup (for example, the server's UDP port is unreachable), UDP goes directly through a child, without failover.
+---
 
-### Parameter ownership
+### Configuration Reference
 
-The client is the Multipath outbound; the server is the Multipath inbound. Directions are named from the client's point of view.
+Directions are named from the client's perspective (`upload`: client → server; `download`: server → client). Directional policies and buffer ceilings are sent in the client handshake and enforced by the endpoint owning each direction's sender or buffer; `memory_limit` and `handshake_timeout` remain host-local. Defaults are the recommended settings.
 
-| Direction | Sender | Receiver |
+#### Client Fields (`type: "multipath"` outbound)
+
+| Field | Scope and Default | Example |
 | --- | --- | --- |
-| Upload | Client | Server |
-| Download | Server | Client |
+| `legs` | **Required**. 2–3 equal legs, each referencing a distinct TCP-capable child outbound; order only breaks ties. | `[{"outbound": "a"}, {"outbound": "b"}]` |
+| `legs[].upload`, `legs[].download` | Per-direction leg mode: `all` (default: small-flow copies + bulk aggregation), `small` (small-flow copies only; takes over bulk only when no `all` leg is usable), `backup` (used only when no `all`/`small` leg is usable; dials on demand if `backup` in both directions). At least one leg must be `all` in each direction. | `"all"`, `"small"`, `"backup"` |
+| `server`, `server_port` | **Required**. Multipath aggregation server address and port reached through every child outbound (`"127.0.0.1"` for loopback Topology 1, public hub address for Topology 2). | `"127.0.0.1"`, `39000` |
+| `psk` | Pre-shared key matching the server; authenticates every TCP handshake and UDP path challenge with HMAC-SHA256 and replay protection. | `"long-random-secret"` |
+| `small_flow_mbps` | Small-flow threshold in Mbps per connection/association and direction. Default `24`; `0` makes all traffic bulk from byte zero. | `24`, `0` |
+| `bulk_fallback` | Default `false`. When `true`, a bulk flow staying below half the threshold for 2 s without backlog returns to small-flow replication. | `true`, `false` |
+| `small_flow_datagrams` | Experimental, default `false`. Carries small-flow TCP data (up to 8 Mbps with 128 KiB bursts while below `small_flow_mbps / 4`) and acknowledgements as UDP datagrams over native-UDP child outbounds to eliminate stream head-of-line blocking on lossy links. | `true`, `false` |
+| `small_flow_fec` | Experimental, **enabled by default (`true`) whenever `small_flow_datagrams` is `true`**. Sends data shards on the fastest UDP leg plus adaptive Reed-Solomon parity shards sized to each leg's measured loss; set `false` explicitly for pure datagram retransmission without parity. | `true`, `false` |
+| `tcp_fast_open` | Multipath early write (default `true`): merges the hello with initial payload to save one RTT. Child and OS socket TFO are configured separately. | `true`, `false` |
+| `failover_timeout` | Time without a probe reply before a leg's TCP or UDP is marked unavailable; default `"5s"` (`1s`–`5m`). | `"5s"` |
+| `failback_delay` | Maximum stability hold before a repeatedly failing leg re-enters service (starts at 3 s, doubles up to this cap); default `"30s"` (`1s`–`1h`). | `"30s"` |
+| `frame_size` | Maximum DATA frame payload in both directions; default `"32KB"` (`1KB`–`1MB`). | `"32KB"` |
+| `memory_limit` | Shared host-local budget; omitted/`0` uses `min(512 MiB, available memory × 0.5)` including Linux cgroup headroom. Start with `"256MB"` on 1 GiB hosts. | `"256MB"` |
+| `handshake_timeout` | Per-leg handshake deadline; default `"10s"` (`1s`–`60s`). | `"10s"` |
+| `queue_frames`, `send_buffer_bytes`, `receive_window_bytes`, `path_stall_timeout_min` | Adaptive buffer ceilings and stall detection floor; see [Mechanism Guide](docs/multipath.md#8-byte-stream-adaptive-ceilings-and-shared-memory-budget). | |
+| `status_file` | Local JSON telemetry file (schema 6), refreshed every second with server downlink status and datagram/ACK metrics. | `"/var/run/multipath.json"` |
 
-The client sends the policies of both directions (leg modes, `small_flow_mbps`, `bulk_fallback`, `small_flow_datagrams`, `small_flow_fec` and buffer ceilings) and a common `frame_size` in its hello; the server validates and confirms them without substituting its own defaults. The client applies the legs' `upload` modes and the server their `download` modes. All legs and every reattachment must match, and invalid policies or insufficient server memory reject the connection with a reason. Each host's `memory_limit` stays independent. A buffer ceiling is enforced by the host that owns that buffer, for example the upload `receive_window_bytes` by the server and the download one by the client. Policies do not tune child TCP/QUIC buffers, congestion control or UDP forwarding.
+#### Server Fields (`type: "multipath"` inbound)
 
-### Client fields
-
-| Field | Scope and default | Examples |
+| Field | Scope and Default | Example |
 | --- | --- | --- |
-| `legs` | Two or three legs, each naming a different TCP-capable child outbound. Legs are equal; their order only breaks ties. | `[{"outbound": "a"}, {"outbound": "b"}]` |
-| `legs[].upload`, `legs[].download` | What the leg carries in that direction: `all` (default), `small` or `backup`, see below. At least one leg must be `all` in each direction. | `"all"`, `"small"`, `"backup"` |
-| `server`, `server_port` | Aggregation server reached through every child; required. | `"203.0.113.10"`, `39000` |
-| `psk` | Pre-shared key, must match the server; empty disables authentication. | `"a-long-random-string"` |
-| `small_flow_mbps` | Small flow rate, judged per connection (and UDP association) and direction. 24 when omitted; 0 makes every flow bulk from its first byte. Flows below a quarter of it never become bulk because their legs' round trips rise; on legs slower than the flow, a lasting backlog still makes it bulk. | `24`, `0` |
-| `bulk_fallback` | Default false: a bulk flow stays bulk for the rest of the connection. With true, a bulk flow below half the rate for 2 s with nothing backlogged becomes small again. | `true`, `false` |
-| `small_flow_datagrams` | Experimental, default false. With true, small flows' TCP data (8 Mbit/s and 128 KiB bursts per connection; none for a connection that sent a quarter of `small_flow_mbps` over the last second) and every connection's feedback go as UDP datagrams on every leg instead of on the legs' streams, and multipath resends what is lost; for legs that lose packets. Needs children that relay UDP natively, see [the mechanism notes](docs/multipath.md#experimental-small-flow-datagrams). | `true`, `false` |
-| `small_flow_fec` | Experimental, default false; needs `small_flow_datagrams`. With true, the data of those datagrams go on the fastest leg only, with Reed-Solomon parity on every leg sized to its measured loss, so that most losses are recovered at once; costs about one more copy without loss, more the more the legs lose. | `true`, `false` |
-| `tcp_fast_open` | Multipath early write: hello merged with the first DATA, default true; with small flows, joining legs also send their hello with their first copy. Child and server socket TFO are separate. | `true`, `false` |
-| `frame_size` | Largest DATA payload in both directions, excluding headers. Default 32 KiB, range 1 KiB–1 MiB; shorter frames are allowed. | `32768`, `"64KB"` |
-| `queue_frames`, `send_buffer_bytes`, `receive_window_bytes`, `path_stall_timeout_min` | Buffer ceilings and stall detection, shared by both directions; see below. | |
-| `status_file` | Local JSON status (schema 6), off by default; updated every second, including server downlink telemetry. | `"/var/run/multipath.json"` |
-| `memory_limit`, `handshake_timeout` | Host-local resources, see below. | |
-| `failover_timeout` | Failure detection for a leg's TCP or UDP, default 5 s, range 1 s–5 min. | `"5s"` |
-| `failback_delay` | Longest stability hold before a leg that failed repeatedly is used again: 3 s at first, doubling up to this value. Default 30 s, range 1 s–1 h. | `"30s"`, `"1m"` |
+| `listen`, `listen_port` | Standard `sing-box` TCP+UDP listener (`"127.0.0.1"` for single-hub loopback, `"::"` with TCP & UDP allowed for cross-node aggregation). | `"127.0.0.1"`, `39000` |
+| `psk` | Pre-shared key matching the client; rejects unsigned, mistimed (±2 min), or replayed TCP handshakes and UDP challenges. Keep system or `ntp` clocks synced. | `"long-random-secret"` |
+| `allowed_ips` | Source IP/CIDR allowlist applied before handshake parsing or UDP relay; recommended whenever listening on a public address. | `["127.0.0.1/32", "198.51.100.10/32"]` |
+| `memory_limit` | Server's independent shared memory budget. | `"512MB"` |
+| `handshake_timeout` | Server leg handshake deadline; default `"10s"` (`1s`–`60s`). | `"10s"` |
+| `tcp_fast_open` | Server TCP listener socket TFO option. | `true`, `false` |
 
-### Leg modes
-
-| Mode | Small flows | Bulk flows |
-| --- | --- | --- |
-| `all` (default) | A copy of every byte | Aggregated |
-| `small` | A copy of every byte | Only while no `all` leg is usable |
-| `backup` | Only while no `all`/`small` leg is usable | Only while no other leg is usable |
-
-**Small and bulk flows** are judged per connection and direction. A new connection starts small and becomes bulk when it sends faster than `small_flow_mbps` (a token bucket with a 256 KiB burst) or when the legs carrying it are the bottleneck (unsent data stay backlogged while delivery stops growing, or their round trips stay far above the minimum). Copies of small flows cost traffic; `backup` legs normally take no data copies, feedback copies or RTT probes. See [Small and bulk flows](docs/multipath.md#small-and-bulk-flows).
-
-### Buffer and stall fields
-
-These fields are set **only on the client**, shared by both directions and applied by each direction's sender or receiver. Limits are per logical connection and direction. **The defaults are the recommended values**; leave the ceilings unset unless you need a hard cap.
-
-| Field | Application and default | Examples |
-| --- | --- | --- |
-| `queue_frames` | **Ceiling** of unsent data in `frame_size` units, default 256. The working value is about 10 ms of delivery rate, at least 1 MiB. Range 8–4096; the product may not exceed 64 MiB. | `256` |
-| `send_buffer_bytes` | **Ceiling** of the send history shared by all legs, unsent data included; 512 MiB when omitted. The working value is about twice the bandwidth-delay product within the host's max-min fair share. | `0`, `"64MB"` |
-| `receive_window_bytes` | **Ceiling** of the receive window; 512 MiB when omitted. The working value is the session's max-min fair share on the receiver. | `0`, `"128MB"` |
-| `path_stall_timeout_min` | Floor of no-progress detection; adaptive when omitted, otherwise 100 ms–5 min. Not a fixed retransmission interval. | `"500ms"` |
-
-### Host-local and server fields
-
-| Field | Scope and default | Examples |
-| --- | --- | --- |
-| `memory_limit` | Shared budget of each local Multipath inbound/outbound; never negotiated. Omitted/0 means `min(512 MiB, available memory × 0.5)`, with cgroup headroom on Linux. Not an RSS or child-buffer cap. | `0`, `"256MB"` |
-| `handshake_timeout` | Leg handshake deadline on each host, default 10 s, range 1–60 s. | `"10s"` |
-| `listen`, `listen_port` | Server only; standard sing-box TCP/UDP listen fields. Both TCP and UDP must be reachable. | `"::"`, `39000` |
-| Server `psk` | Pre-shared key matching the client; unauthenticated or wrongly signed TCP hellos and UDP path challenges are rejected. | `"a-long-random-string"` |
-| Server `allowed_ips` | Accept child connections and UDP relay datagrams only from these source prefixes (or single addresses); empty means unrestricted. | `["198.51.100.0/24"]` |
-| Server `tcp_fast_open` | Server TCP socket option. | `true`, `false` |
-
-A server without `psk` or `allowed_ips` listening on a non-private address logs a warning.
-
-Memory strings use integers with binary units: `"2MB"` and `"2 MB"` both mean 2,097,152 bytes. Case-insensitive `B`, `K`/`KB`, `M`/`MB` through `E`/`EB` are accepted; `KiB`/`MiB` and fractions are not. Mbps means 1,000,000 bits per second. On a 1 GiB host, start with `"memory_limit": "256MB"`. The memory regions and the automatic Go soft limit are described in [Memory and backpressure](docs/multipath.md#memory-and-backpressure).
-
-### Upgrading to v17
-
-- **Breaking: upgrade both endpoints together.** Protocol v17 (including `SMU8` authenticated UDP challenges) is not compatible with v16, beta10–12 (v14) or the multi-leg prototype (v15), with no fallback. A version mismatch fails the connection, the log asks to upgrade both endpoints and the status file reports `server_protocol` -1. The status file remains schema 6.
-- **Old fields are errors:** the client fields `outbounds`, `preferred`, `udp_outbound`, `saving_outbounds`, `udp_redundancy_mbps`, `failover_enabled`, `upload` and `download` fail with an error naming the replacement.
-- **Changed behavior:** failover is always on, so the server port must accept TCP and UDP; `frame_size` defaults to 32 KiB instead of 64 KiB; `small_flow_mbps` defaults to 24, so new connections start with a copy on every `all`/`small` leg (set 0 to turn this off).
-- **Server configuration is unchanged.**
-
-| Old configuration | v16 configuration |
-| --- | --- |
-| `outbounds` + `preferred` (preferred, second and extra leg) | `legs`, one entry per outbound; legs are equal and their order only breaks ties, so the old order can be kept |
-| `saving_outbounds` | That leg with `backup` in both directions; `small` instead if it was meant to take redundant copies (`redundancy_includes_saving`) |
-| `leg0_traffic_saving: true` in a direction | The former preferred leg set to `small` in that direction |
-| `aggregation_enabled: false` in a direction | The other legs set to `backup` in that direction |
-| `redundancy_mbps`, `udp_redundancy_mbps` | Top-level `small_flow_mbps`, one value for TCP, UDP and both directions (take the larger if they differed) |
-| `udp_outbound` | Remove; the bulk UDP leg is chosen automatically |
-| `failover_enabled` | Remove; failover is always on |
-| `activation_*` | Remove; `small_flow_mbps` and automatic bottleneck detection decide when to aggregate |
-| `queue_frames`, `send_buffer_bytes`, `receive_window_bytes`, `path_stall_timeout_min` inside a direction | Move to the top level, shared by both directions |
-
-Coming from beta9 or earlier, note also that `queue_frames`, `send_buffer_bytes` and `receive_window_bytes` are ceilings instead of capacities and the working values follow paths and memory automatically; values set only to enlarge buffers can be removed.
-
-### Legacy configuration
-
-The server still recognizes the older flat fields `aggregation_enabled`, all five `activation_*` fields, `queue_frames`, `chunk_size`, `max_reorder_frames`, `max_reorder_bytes`, `leg1_replay_bytes`, `leg1_replay_timeout` and `bandwidth_mbps` **only to warn and ignore them**; remove them, since the server configures no direction policy. The client no longer recognizes these names and rejects them as unknown fields. The oldest names map as follows:
-
-| Old field | Current configuration |
-| --- | --- |
-| `chunk_size` | Client top-level `frame_size` |
-| `leg1_replay_bytes` | Client top-level `send_buffer_bytes`, shared by all legs |
-| `max_reorder_bytes` | Client top-level `receive_window_bytes`, enforced by each direction's receiver |
-| `leg1_replay_timeout` | Client top-level `path_stall_timeout_min`, applicable to any leg |
-| `bandwidth_mbps` | Remove; scheduling is automatic, with no replacement weight or rate cap |
-| `max_reorder_frames` | Remove; there is no `receive_window_frames` option |
-
-Unknown fields and invalid field values are errors. Remove server-side `failover_enabled` as well.
-
-Upstream features: [sing-box documentation](https://sing-box.sagernet.org/).
+> **Units & Compatibility**: Byte sizes accept integers with case-insensitive binary suffixes (`"32KB"`, `"256MB"`; no `KiB`/`MiB` or decimals), and `Mbps` means `1,000,000 bit/s`. Both endpoints must run `multipath2` builds (wire protocol v17); all `1.14.x-multipath2` upstream-tracking builds and `1.14.12-multipath2.x` point releases interoperate seamlessly. For all upstream `sing-box` features, see the [official sing-box documentation](https://sing-box.sagernet.org/).
 
 ## License
 

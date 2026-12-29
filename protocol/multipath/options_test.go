@@ -91,6 +91,21 @@ func TestOptionsDefaults(t *testing.T) {
 	if err != nil || zero.cfg.SmallRate != 0 {
 		t.Fatalf("explicit zero: %v", err)
 	}
+	dgDefaultFEC, err := testPolicyOutbound(t, `{"small_flow_datagrams":true}`, log.NewNOPFactory().Logger())
+	if err != nil || !dgDefaultFEC.cfg.DatagramData || !dgDefaultFEC.cfg.DatagramFEC || !dgDefaultFEC.cfg.PeerDatagramFEC {
+		t.Fatalf("small_flow_datagrams without explicit small_flow_fec must enable FEC by default: %+v %v", dgDefaultFEC, err)
+	}
+	dgPure, err := testPolicyOutbound(t, `{"small_flow_datagrams":true,"small_flow_fec":false}`, log.NewNOPFactory().Logger())
+	if err != nil || !dgPure.cfg.DatagramData || dgPure.cfg.DatagramFEC || dgPure.cfg.PeerDatagramFEC {
+		t.Fatalf("explicit small_flow_fec:false must keep pure datagram mode: %+v %v", dgPure, err)
+	}
+	dgOffExplicitFalse, err := testPolicyOutbound(t, `{"small_flow_fec":false}`, log.NewNOPFactory().Logger())
+	if err != nil || dgOffExplicitFalse.cfg.DatagramData || dgOffExplicitFalse.cfg.DatagramFEC {
+		t.Fatalf("small_flow_fec:false with datagrams off must succeed: %+v %v", dgOffExplicitFalse, err)
+	}
+	if _, err := testPolicyOutbound(t, `{"small_flow_fec":true}`, log.NewNOPFactory().Logger()); err == nil {
+		t.Fatal("small_flow_fec:true without small_flow_datagrams must fail")
+	}
 }
 
 func TestOptionsInvalid(t *testing.T) {
