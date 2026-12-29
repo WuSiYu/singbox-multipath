@@ -162,6 +162,7 @@ func (c *mpCore) pumpLoop() {
 		// for a window update.
 		dgCopyReady := !dgCopyDue.IsZero() && !now.Before(dgCopyDue)
 		datagramOnly := primary == nil && datagramFeedback != 0 && !c.datagramRXAt.IsZero()
+		throttled := false
 		if (primary != nil || datagramOnly) && (c.feedbackDirty || dgCopyReady) {
 			streamDirty := c.feedbackDirty
 			if !streamDirty || now.Sub(lastFeedback) >= 5*time.Millisecond || c.rx.Complete() {
@@ -188,9 +189,9 @@ func (c *mpCore) pumpLoop() {
 				// copies, none on backups unless only backups carry small
 				// flows now: they may be metered. Idle repeats and periodic
 				// stream-sync wakeups carry no new receive state and send no
-				// datagram copies; secondary UDP legs space their redundant
-				// copies by feedbackCopyInterval, flushing the trailing copy
-				// once the spacing allows.
+				// datagram copies; when the peer sends FEC parity, secondary
+				// UDP legs space their redundant copies by feedbackCopyInterval
+				// and flush the trailing copy once the spacing allows.
 				active := !c.datagramRXAt.IsZero() && now.Sub(c.datagramRXAt) < datagramActiveWindow
 				dgDirty := c.dgFeedbackDirty
 				var feedbackLegs byte
@@ -203,21 +204,25 @@ func (c *mpCore) pumpLoop() {
 				dgCopyDue = time.Time{}
 				var sendDgLegs byte
 				if feedbackLegs != 0 {
-					dgPrimary := c.bestDatagramFeedbackLegLocked(feedbackLegs)
-					if dgDirty {
-						lastDgFeedbackAt = now
-					}
-					for id := uint8(0); id < maxLegs; id++ {
-						if feedbackLegs&(1<<id) == 0 {
-							continue
+					if !c.cfg.PeerDatagramFEC {
+						sendDgLegs = feedbackLegs
+					} else {
+						dgPrimary := c.bestDatagramFeedbackLegLocked(feedbackLegs)
+						if dgDirty {
+							lastDgFeedbackAt = now
 						}
-						if dgDirty && (int(id) == dgPrimary || c.rx.Complete() || newlyExcluded || now.Sub(dgFeedbackAt[id]) >= feedbackCopyInterval) ||
-							!dgDirty && dgFeedbackAt[id].Before(lastDgFeedbackAt) && now.Sub(dgFeedbackAt[id]) >= feedbackCopyInterval {
-							sendDgLegs |= 1 << id
-							dgFeedbackAt[id] = now
-						} else if dgDirty || dgFeedbackAt[id].Before(lastDgFeedbackAt) {
-							if due := dgFeedbackAt[id].Add(feedbackCopyInterval); dgCopyDue.IsZero() || due.Before(dgCopyDue) {
-								dgCopyDue = due
+						for id := uint8(0); id < maxLegs; id++ {
+							if feedbackLegs&(1<<id) == 0 {
+								continue
+							}
+							if dgDirty && (int(id) == dgPrimary || c.rx.Complete() || newlyExcluded || now.Sub(dgFeedbackAt[id]) >= feedbackCopyInterval) ||
+								!dgDirty && dgFeedbackAt[id].Before(lastDgFeedbackAt) && now.Sub(dgFeedbackAt[id]) >= feedbackCopyInterval {
+								sendDgLegs |= 1 << id
+								dgFeedbackAt[id] = now
+							} else if dgDirty || dgFeedbackAt[id].Before(lastDgFeedbackAt) {
+								if due := dgFeedbackAt[id].Add(feedbackCopyInterval); dgCopyDue.IsZero() || due.Before(dgCopyDue) {
+									dgCopyDue = due
+								}
 							}
 						}
 					}
@@ -268,12 +273,13 @@ func (c *mpCore) pumpLoop() {
 				}
 			} else {
 				wait = 5*time.Millisecond - now.Sub(lastFeedback)
+				throttled = true
 			}
 		}
-		if !copyDue.IsZero() {
+		if !copyDue.IsZero() && !throttled {
 			wait = min(wait, max(0, copyDue.Sub(now)))
 		}
-		if !dgCopyDue.IsZero() {
+		if !dgCopyDue.IsZero() && (primary != nil || datagramOnly) && datagramFeedback != 0 && !throttled {
 			wait = min(wait, max(0, dgCopyDue.Sub(now)))
 		}
 		legs := c.availableLegs()

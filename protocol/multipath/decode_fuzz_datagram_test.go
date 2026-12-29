@@ -158,7 +158,7 @@ func FuzzRecoveryControlAndHelloResponse(f *testing.F) {
 func fuzzReceiver(t *testing.T, fec bool) (*mpCore, net.Conn) {
 	cfg := testCoreConfig()
 	cfg.ReceiveWindowBytes = 1 << 20
-	cfg.DatagramFeedback, cfg.DatagramFEC, cfg.PeerSmallRate, cfg.DatagramLegMask = true, fec, 1<<40, 3
+	cfg.DatagramFeedback, cfg.DatagramFEC, cfg.PeerDatagramFEC, cfg.PeerSmallRate, cfg.DatagramLegMask = true, fec, fec, 1<<40, 3
 	cfg.DatagramLegs = func() byte { return 3 }
 	cfg.SendDatagram = func(byte, byte, uint32, uint64, uint16, uint16, []byte) bool { return true }
 	core, app := newCore(context.Background(), cfg)

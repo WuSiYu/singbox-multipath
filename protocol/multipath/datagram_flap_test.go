@@ -23,6 +23,7 @@ func TestDatagramFlappingLegsDeliver(t *testing.T) {
 				cfg := testCoreConfig()
 				cfg.SmallRate = 1 << 40
 				cfg.DatagramFEC = mode == "fec"
+				cfg.PeerDatagramFEC = cfg.DatagramFEC
 				var left, right *mpCore
 				var mu sync.Mutex
 				rng := rand.New(rand.NewSource(seed))

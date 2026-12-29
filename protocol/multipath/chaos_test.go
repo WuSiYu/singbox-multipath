@@ -662,6 +662,7 @@ func runChaos(t *testing.T, seed uint64, shared *chaosShared) {
 		if datagrams > 0 {
 			cfg.DatagramData, cfg.DatagramFeedback = true, true
 			cfg.DatagramFEC = datagrams == 2
+			cfg.PeerDatagramFEC = cfg.DatagramFEC
 			cfg.DatagramLegMask = 1<<legCount - 1
 			cfg.DatagramLegs = r.udpLegs
 			cfg.DatagramState = &datagramLegState{}

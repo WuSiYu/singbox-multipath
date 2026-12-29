@@ -18,6 +18,7 @@ func testLossySim(t *testing.T, mode string, loss [2]float64, delay [2]time.Dura
 	cfg := testCoreConfig()
 	cfg.SmallRate = 1 << 40
 	cfg.DatagramFEC = mode == "fec"
+	cfg.PeerDatagramFEC = cfg.DatagramFEC
 	var left, right *mpCore
 	var mu sync.Mutex
 	rng := rand.New(rand.NewSource(7))

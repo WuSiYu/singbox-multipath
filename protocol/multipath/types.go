@@ -47,11 +47,13 @@ type coreConfig struct {
 	DatagramLegs  func() byte
 	DatagramState *datagramLegState
 	// DatagramFEC (small_flow_fec) adds Reed-Solomon parity to the data
-	// sent as datagrams (datagram_fec.go). DatagramPaths is the legs' loss
-	// and round trip in the direction this side sends; DatagramReport what
-	// this side tells the peer about the direction it receives;
-	// OnPeerReport receives the peer's.
+	// sent as datagrams (datagram_fec.go); PeerDatagramFEC reports whether
+	// the peer sends parity in the direction this side receives.
+	// DatagramPaths is the legs' loss and round trip in the direction this
+	// side sends; DatagramReport what this side tells the peer about the
+	// direction it receives; OnPeerReport receives the peer's.
 	DatagramFEC         bool
+	PeerDatagramFEC     bool
 	DatagramPaths       func() [maxLegs]datagramPath
 	DatagramReport      func() ([maxLegs]legReport, byte)
 	OnPeerReport        func([maxLegs]legReport, byte)

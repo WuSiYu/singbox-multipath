@@ -209,6 +209,7 @@ func configForPolicy(memory *memoryBudget, frameSize int, tx, rx directionPolicy
 		SmallRate: tx.SmallBytesPS, PeerSmallRate: rx.SmallBytesPS, BulkFallback: tx.BulkFallback,
 		DatagramData: tx.SmallDatagrams, DatagramFeedback: rx.SmallDatagrams, DatagramLegMask: tx.DatagramLegs | rx.DatagramLegs,
 		DatagramFEC:      tx.SmallDatagrams && tx.SmallFEC,
+		PeerDatagramFEC:  rx.SmallDatagrams && rx.SmallFEC,
 		ActivationWindow: defaultActivationWindow, QueueFrames: int(tx.QueueFrames), QueueBytes: int64(tx.QueueFrames) * int64(frameSize),
 		SendBufferBytes: int64(tx.SendBufferBytes), ReceiveWindowBytes: int64(rx.ReceiveWindowBytes), PathStallTimeoutMin: tx.PathStallTimeoutMin,
 	}

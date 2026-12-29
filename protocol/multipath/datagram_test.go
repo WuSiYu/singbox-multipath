@@ -108,8 +108,8 @@ func TestSmallFECPolicy(t *testing.T) {
 	memory := newMemoryBudget(64<<20, false)
 	client, _ := configForPolicy(memory, 4096, policy.Upload, policy.Download)
 	server, _ := configForPolicy(memory, 4096, policy.Download, policy.Upload)
-	if client.DatagramFEC || !server.DatagramFEC {
-		t.Fatalf("FEC: client %v server %v", client.DatagramFEC, server.DatagramFEC)
+	if client.DatagramFEC || !client.PeerDatagramFEC || !server.DatagramFEC || server.PeerDatagramFEC {
+		t.Fatalf("FEC: client tx=%v/rx=%v server tx=%v/rx=%v", client.DatagramFEC, client.PeerDatagramFEC, server.DatagramFEC, server.PeerDatagramFEC)
 	}
 	if err := (directionPolicy{SmallFEC: true, QueueFrames: 64}).validate(4096); err == nil {
 		t.Fatal("small_flow_fec without small_flow_datagrams accepted")
@@ -247,6 +247,7 @@ func testDatagramsAroundStuckLegs(t *testing.T, mode string) {
 	cfg := testCoreConfig()
 	cfg.SmallRate = 1 << 40
 	cfg.DatagramFEC = mode == "fec"
+	cfg.PeerDatagramFEC = cfg.DatagramFEC
 	var left, right *mpCore
 	var dropOdd atomic.Bool
 	var pieces atomic.Uint64
@@ -430,6 +431,7 @@ func datagramPairOn(t *testing.T, mode string, udp byte, paths *[maxLegs]datagra
 	cfg := testCoreConfig()
 	cfg.SmallRate = 1 << 40
 	cfg.DatagramFEC = mode == "fec"
+	cfg.PeerDatagramFEC = cfg.DatagramFEC
 	var mu sync.Mutex
 	tries := make(map[[2]uint64]int)
 	leftCfg := cfg
@@ -1319,98 +1321,113 @@ func TestBestIdleLegReady(t *testing.T) {
 }
 
 func TestDatagramFeedbackSpacingAndIdle(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		cfg := testCoreConfig()
-		cfg.SmallRate = 1 << 40
-		policy := &recoveryPolicy{}
-		policy.update(recoveryState{epoch: 1, mask: 7, udpMask: 7})
-		cfg.Recovery = policy
+	for _, mode := range datagramTestModes {
+		t.Run(mode, func(t *testing.T) {
+			fec := mode == "fec"
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testCoreConfig()
+				cfg.SmallRate = 1 << 40
+				cfg.DatagramFEC, cfg.PeerDatagramFEC = fec, fec
+				policy := &recoveryPolicy{}
+				policy.update(recoveryState{epoch: 1, mask: 7, udpMask: 7})
+				cfg.Recovery = policy
 
-		var left, right *mpCore
-		var acks [maxLegs]atomic.Uint64
-		leftCfg := cfg
-		leftCfg.DatagramData, leftCfg.DatagramLegMask = true, 7
-		leftCfg.DatagramLegs = func() byte { return 7 }
-		leftCfg.SendDatagram = func(kind, leg byte, pn uint32, seq uint64, index, total uint16, data []byte) bool {
-			return true
-		}
+				var left, right *mpCore
+				var acks [maxLegs]atomic.Uint64
+				leftCfg := cfg
+				leftCfg.DatagramData, leftCfg.DatagramLegMask = true, 7
+				leftCfg.DatagramLegs = func() byte { return 7 }
+				leftCfg.SendDatagram = func(kind, leg byte, pn uint32, seq uint64, index, total uint16, data []byte) bool {
+					return true
+				}
 
-		rightCfg := cfg
-		rightCfg.DatagramFeedback, rightCfg.PeerSmallRate, rightCfg.DatagramLegMask = true, cfg.SmallRate, 7
-		rightCfg.DatagramLegs = func() byte { return 7 }
-		rightCfg.SendDatagram = func(kind, leg byte, pn uint32, seq uint64, index, total uint16, data []byte) bool {
-			if kind == recoveryUDPAck {
-				acks[leg].Add(1)
-				left.receiveDatagramFeedback(append([]byte(nil), data...))
-			}
-			return true
-		}
+				rightCfg := cfg
+				rightCfg.DatagramFeedback, rightCfg.PeerSmallRate, rightCfg.DatagramLegMask = true, cfg.SmallRate, 7
+				rightCfg.DatagramLegs = func() byte { return 7 }
+				rightCfg.SendDatagram = func(kind, leg byte, pn uint32, seq uint64, index, total uint16, data []byte) bool {
+					if kind == recoveryUDPAck {
+						acks[leg].Add(1)
+						left.receiveDatagramFeedback(append([]byte(nil), data...))
+					}
+					return true
+				}
 
-		var leftApp, rightApp net.Conn
-		left, leftApp = newCore(context.Background(), leftCfg)
-		right, rightApp = newCore(context.Background(), rightCfg)
-		defer func() {
-			leftApp.Close()
-			rightApp.Close()
-			left.Close()
-			right.Close()
-			<-left.released
-			<-right.released
-		}()
-		for id := uint8(0); id < maxLegs; id++ {
-			a, b := net.Pipe()
-			connectTestLeg(t, left, right, id, a, b)
-		}
-		waitLegsReady(t, left, 0, 1, 2)
-		synctest.Wait()
-		time.Sleep(10 * time.Millisecond)
-		synctest.Wait()
+				var leftApp, rightApp net.Conn
+				left, leftApp = newCore(context.Background(), leftCfg)
+				right, rightApp = newCore(context.Background(), rightCfg)
+				defer func() {
+					leftApp.Close()
+					rightApp.Close()
+					left.Close()
+					right.Close()
+					<-left.released
+					<-right.released
+				}()
+				for id := uint8(0); id < maxLegs; id++ {
+					a, b := net.Pipe()
+					connectTestLeg(t, left, right, id, a, b)
+				}
+				waitLegsReady(t, left, 0, 1, 2)
+				synctest.Wait()
+				time.Sleep(10 * time.Millisecond)
+				synctest.Wait()
 
-		// First arrival sends feedback immediately on every active UDP leg.
-		right.receiveDatagram(0, 1, 0, 0, 0, bytes.Repeat([]byte{1}, 100))
-		synctest.Wait()
-		if acks[0].Load() != 1 || acks[1].Load() != 1 || acks[2].Load() != 1 {
-			t.Fatalf("initial burst ACKs = [%d %d %d], want [1 1 1]", acks[0].Load(), acks[1].Load(), acks[2].Load())
-		}
+				// First arrival sends feedback immediately on every active UDP leg.
+				right.receiveDatagram(0, 1, 0, 0, 0, bytes.Repeat([]byte{1}, 100))
+				synctest.Wait()
+				if acks[0].Load() != 1 || acks[1].Load() != 1 || acks[2].Load() != 1 {
+					t.Fatalf("initial burst ACKs = [%d %d %d], want [1 1 1]", acks[0].Load(), acks[1].Load(), acks[2].Load())
+				}
 
-		// Subsequent arrivals within feedbackCopyInterval (20 ms) send on the
-		// primary leg every 5 ms while spacing secondary legs.
-		time.Sleep(6 * time.Millisecond)
-		right.receiveDatagram(0, 2, 100, 0, 0, bytes.Repeat([]byte{2}, 100))
-		synctest.Wait()
-		time.Sleep(6 * time.Millisecond)
-		right.receiveDatagram(0, 3, 200, 0, 0, bytes.Repeat([]byte{3}, 100))
-		synctest.Wait()
-		if acks[0].Load() != 3 || acks[1].Load() != 1 || acks[2].Load() != 1 {
-			t.Fatalf("within 20ms spacing ACKs = [%d %d %d], want [3 1 1]", acks[0].Load(), acks[1].Load(), acks[2].Load())
-		}
+				// With FEC enabled, arrivals within feedbackCopyInterval (20 ms) send
+				// on the primary leg every 5 ms while spacing secondary legs; without
+				// FEC, every arrival sends copies on all active UDP legs immediately.
+				time.Sleep(6 * time.Millisecond)
+				right.receiveDatagram(0, 2, 100, 0, 0, bytes.Repeat([]byte{2}, 100))
+				synctest.Wait()
+				time.Sleep(6 * time.Millisecond)
+				right.receiveDatagram(0, 3, 200, 0, 0, bytes.Repeat([]byte{3}, 100))
+				synctest.Wait()
+				wantSecondaryDuring := uint64(3)
+				if fec {
+					wantSecondaryDuring = 1
+				}
+				if acks[0].Load() != 3 || acks[1].Load() != wantSecondaryDuring || acks[2].Load() != wantSecondaryDuring {
+					t.Fatalf("within 20ms ACKs = [%d %d %d], want [3 %d %d]", acks[0].Load(), acks[1].Load(), acks[2].Load(), wantSecondaryDuring, wantSecondaryDuring)
+				}
 
-		// Once feedbackCopyInterval elapses, one trailing copy flushes to the
-		// secondary legs.
-		time.Sleep(10 * time.Millisecond)
-		synctest.Wait()
-		if acks[0].Load() != 3 || acks[1].Load() != 2 || acks[2].Load() != 2 {
-			t.Fatalf("after trailing copy flush ACKs = [%d %d %d], want [3 2 2]", acks[0].Load(), acks[1].Load(), acks[2].Load())
-		}
+				// Once feedbackCopyInterval elapses, FEC mode flushes one trailing copy
+				// to secondary legs while pure mode emits nothing extra.
+				time.Sleep(10 * time.Millisecond)
+				synctest.Wait()
+				wantSecondaryAfter := uint64(3)
+				if fec {
+					wantSecondaryAfter = 2
+				}
+				if acks[0].Load() != 3 || acks[1].Load() != wantSecondaryAfter || acks[2].Load() != wantSecondaryAfter {
+					t.Fatalf("after 20ms window ACKs = [%d %d %d], want [3 %d %d]", acks[0].Load(), acks[1].Load(), acks[2].Load(), wantSecondaryAfter, wantSecondaryAfter)
+				}
 
-		// Stream-owed sync (100 ms) and idle repeats (15 s) send stream WINDOW
-		// frames without emitting redundant datagram ACKs.
-		before := [maxLegs]uint64{acks[0].Load(), acks[1].Load(), acks[2].Load()}
-		streamBefore := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load() + right.legCounters[2].feedbackTX.Load()
-		time.Sleep(idleFeedbackInterval + time.Second)
-		synctest.Wait()
-		after := [maxLegs]uint64{acks[0].Load(), acks[1].Load(), acks[2].Load()}
-		streamAfter := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load() + right.legCounters[2].feedbackTX.Load()
-		if after != before {
-			t.Fatalf("idle period emitted datagram ACKs: before=%v after=%v", before, after)
-		}
-		if streamAfter <= streamBefore {
-			t.Fatal("idle period did not emit stream feedback")
-		}
-		if right.datagramAckTX.Load() == 0 || left.datagramAckRX.Load() != right.datagramAckTX.Load() {
-			t.Fatalf("ack byte counters mismatch: tx=%d rx=%d", right.datagramAckTX.Load(), left.datagramAckRX.Load())
-		}
-	})
+				// In both modes, stream-owed sync (100 ms) and idle repeats (15 s) send
+				// stream WINDOW frames without emitting redundant datagram ACKs.
+				before := [maxLegs]uint64{acks[0].Load(), acks[1].Load(), acks[2].Load()}
+				streamBefore := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load() + right.legCounters[2].feedbackTX.Load()
+				time.Sleep(idleFeedbackInterval + time.Second)
+				synctest.Wait()
+				after := [maxLegs]uint64{acks[0].Load(), acks[1].Load(), acks[2].Load()}
+				streamAfter := right.legCounters[0].feedbackTX.Load() + right.legCounters[1].feedbackTX.Load() + right.legCounters[2].feedbackTX.Load()
+				if after != before {
+					t.Fatalf("idle period emitted datagram ACKs: before=%v after=%v", before, after)
+				}
+				if streamAfter <= streamBefore {
+					t.Fatal("idle period did not emit stream feedback")
+				}
+				if right.datagramAckTX.Load() == 0 || left.datagramAckRX.Load() != right.datagramAckTX.Load() {
+					t.Fatalf("ack byte counters mismatch: tx=%d rx=%d", right.datagramAckTX.Load(), left.datagramAckRX.Load())
+				}
+			})
+		})
+	}
 }
 
 func TestFECReceiveMemoryAccounting(t *testing.T) {

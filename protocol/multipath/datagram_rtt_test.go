@@ -23,6 +23,7 @@ func TestDatagramRTTGrowthLearned(t *testing.T) {
 				cfg := testCoreConfig()
 				cfg.SmallRate = 1 << 40
 				cfg.DatagramFEC = mode == "fec"
+				cfg.PeerDatagramFEC = cfg.DatagramFEC
 				var left, right *mpCore
 				state := &datagramLegState{}
 				for id := 0; id < 2; id++ {
