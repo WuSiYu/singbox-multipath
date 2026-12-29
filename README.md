@@ -237,7 +237,7 @@ OpenWrt 设备可配合 [luci-app-homeproxy-multipath](https://github.com/WuSiYu
 | `handshake_timeout` | 服务端单腿握手超时，默认 `"10s"`（范围 `1s`–`60s`）。 | `"10s"` |
 | `tcp_fast_open` | 服务端监听 socket 的 TCP Fast Open 开关。 | `true`、`false` |
 
-> **容量与版本说明**：容量字符串使用整数加二进制单位（`"32KB"`、`"256MB"`，不区分大小写，不使用 `KiB`/`MiB` 或小数）；速率 `Mbps` 为 `1,000,000 bit/s`。客户端与服务端须同时运行 `multipath2` 系列构建（线协议 v17）：同一系列内的上游跟进版本（`1.14.x-multipath2`）与功能修订版本（`1.14.12-multipath2.x`）双端完全互通。原生 `sing-box` 其余功能请参考[上游文档](https://sing-box.sagernet.org/)。
+> **容量与版本说明**：容量字符串使用整数加二进制单位（`"32KB"`、`"256MB"`，不区分大小写，不使用 `KiB`/`MiB` 或小数）；速率 `Mbps` 为 `1,000,000 bit/s`。客户端与服务端须运行相同线协议版本的构建（当前 `1.14.12-multipath2` 为线协议 v17；后续版本将跟随主线同步更新为 `1.14.x-multipath2` 或 `1.14.x-multipath2.x`，若涉及线协议升级需双端同步更新，版本不匹配时握手会明确报错拒绝）。原生 `sing-box` 其余功能请参考[上游文档](https://sing-box.sagernet.org/)。
 
 ---
 
@@ -474,7 +474,7 @@ Directions are named from the client's perspective (`upload`: client → server;
 | `handshake_timeout` | Server leg handshake deadline; default `"10s"` (`1s`–`60s`). | `"10s"` |
 | `tcp_fast_open` | Server TCP listener socket TFO option. | `true`, `false` |
 
-> **Units & Compatibility**: Byte sizes accept integers with case-insensitive binary suffixes (`"32KB"`, `"256MB"`; no `KiB`/`MiB` or decimals), and `Mbps` means `1,000,000 bit/s`. Both endpoints must run `multipath2` builds (wire protocol v17); all `1.14.x-multipath2` upstream-tracking builds and `1.14.12-multipath2.x` point releases interoperate seamlessly. For all upstream `sing-box` features, see the [official sing-box documentation](https://sing-box.sagernet.org/).
+> **Units & Compatibility**: Byte sizes accept integers with case-insensitive binary suffixes (`"32KB"`, `"256MB"`; no `KiB`/`MiB` or decimals), and `Mbps` means `1,000,000 bit/s`. Both endpoints must run builds with the same wire protocol version (currently wire protocol v17 in `1.14.12-multipath2`; future releases track upstream as `1.14.x-multipath2` or `1.14.x-multipath2.x`, and both ends must be upgraded together whenever a release bumps the wire protocol—mismatched versions are refused explicitly during handshake). For all upstream `sing-box` features, see the [official sing-box documentation](https://sing-box.sagernet.org/).
 
 ## License
 
